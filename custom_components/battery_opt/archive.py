@@ -49,6 +49,7 @@ from .core.forecast import DaySample
 from .core.tariff import DEFAULT_TARIFF
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from datetime import date
 
     from homeassistant.core import HomeAssistant
@@ -152,20 +153,19 @@ async def async_recent_omie_points(
     return pooled
 
 
-async def async_recent_delivered_prices(  # noqa: PLR0913 - tariff_key is a filter
+async def async_recent_delivered_prices(
     hass: HomeAssistant,
     day: date,
     lookback_days: int,
-    first_quarter: int = 0,
-    last_quarter: int | None = None,
+    bounds: Callable[[date], tuple[int, int | None]] | None = None,
     tariff_key: str = DEFAULT_TARIFF.key,
 ) -> list[float]:
     """
     Pool delivered-price quarters from the `lookback_days` days before `day`.
 
-    Each day's own archived vector is bounded to [first_quarter,
-    last_quarter) before pooling, same convention as
-    `core.appliance.price_cutoff` — a caller that excludes the night
+    Each day's own archived vector is bounded to `bounds(that day)`,
+    [first, last) quarters, before pooling (same clock hours are other
+    quarters on a DST day) — a caller that excludes the night
     via `after` gets a reference that excludes it too, on every
     pooled day, not just today's. Missing or unreadable days
     contribute nothing; the pool can come back empty (fresh install,
@@ -174,15 +174,15 @@ async def async_recent_delivered_prices(  # noqa: PLR0913 - tariff_key is a filt
     """
     pooled: list[float] = []
     for offset in range(1, lookback_days + 1):
-        path = _archive_path(hass, day - timedelta(days=offset))
+        pooled_day = day - timedelta(days=offset)
+        path = _archive_path(hass, pooled_day)
         values = await hass.async_add_executor_job(
             _read_delivered_prices, path, tariff_key
         )
         if not values:
             continue
-        hi = len(values) if last_quarter is None else min(last_quarter, len(values))
-        lo = min(first_quarter, hi)
-        pooled.extend(values[lo:hi])
+        first, last = (0, None) if bounds is None else bounds(pooled_day)
+        pooled.extend(values[first:last])
     return pooled
 
 

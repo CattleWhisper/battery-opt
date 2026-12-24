@@ -235,7 +235,7 @@ magnitudes.)
 - **A silent sensor is not a dead one.** Template sensors report only changes. Use `last_reported`, a timer, or the `unavailable` state, never "no event for N minutes".
 - **HA runs timer callbacks as background tasks.** A test that fires one must `async_block_till_done(wait_background_tasks=True)`, or it checks before the orders are sent.
 - **Never round a stored SoC seed.** 27% of 5.12 kWh is 1.3824; stored as 1.382 it sits below the floor and invalidates the whole plan.
-- **Day vectors are indexed by ELAPSED quarters, never by the wall clock.** A DST day has 92 or 100. Use `core.calendar.quarter_index` and `quarters_in_day`.
+- **Day vectors are indexed by ELAPSED quarters, never by the wall clock.** A DST day has 92 or 100. Use `core.calendar.quarter_index`, `quarters_in_day` and, for the way back to a clock time, `interval_time`; `midnight + i * 15 min` moves the wall clock.
 - **The anti-feed cap register may wear (ADR-0013).** Anti-feed honours `max_discharge_power` (44003), seen on the device 2026-12-24. Whether the register is flash-backed is unknown, so writes are kept few (250 W steps, 10-minute release) and counted by `sensor.battery_opt_discharge_cap_writes_today`. Do not "tighten" the cap to the exact excess. Once configured, that entity belongs to the integration: it keeps its last cap while the power-limit mode is on, and switching the mode off puts it back to 2500 W.
 
 ---

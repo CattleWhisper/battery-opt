@@ -118,7 +118,7 @@ async def test_recent_prices_empty_when_no_archive_exists(
 
 
 async def test_recent_prices_bounds_each_pooled_day(hass: HomeAssistant) -> None:
-    """`first_quarter`/`last_quarter` slice EVERY pooled day, not just one."""
+    """`bounds` slices EVERY pooled day, not just one."""
     series = DaySeries(
         omie_points=(),
         delivered_eur_kwh=tuple(float(i) for i in range(96)),
@@ -128,7 +128,7 @@ async def test_recent_prices_bounds_each_pooled_day(hass: HomeAssistant) -> None
     await async_archive_day(hass, DAY - timedelta(days=2), series)
 
     pooled = await async_recent_delivered_prices(
-        hass, DAY, lookback_days=7, first_quarter=90, last_quarter=96
+        hass, DAY, lookback_days=7, bounds=lambda _day: (90, 96)
     )
 
     assert pooled == [90.0, 91.0, 92.0, 93.0, 94.0, 95.0] * 2

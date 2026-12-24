@@ -46,11 +46,11 @@ the TAR term (ponta/cheias/vazio) throughout this codebase.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from math import fsum
 from typing import TYPE_CHECKING
 
-from .calendar import TZ_PORTUGAL
+from .calendar import TZ_PORTUGAL, interval_time
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -222,15 +222,13 @@ def _as_periods(
 
     The one JSON shape the `get_best_periods` service response and the
     best-periods sensor attributes carry — in time order. Timestamps
-    follow core.plan's segment convention (the vectors' own wall-clock
-    localised to `tz`), so lists built for consecutive days
-    concatenate into one multi-day list.
+    follow core.plan's segment convention (the real time in `tz`), so
+    lists built for consecutive days concatenate into one multi-day list.
     """
-    midnight = datetime(day.year, day.month, day.day, tzinfo=tz)
     return [
         {
-            "start": (midnight + window.start_index * interval).isoformat(),
-            "end": (midnight + window.end_index * interval).isoformat(),
+            "start": interval_time(day, window.start_index, tz, interval).isoformat(),
+            "end": interval_time(day, window.end_index, tz, interval).isoformat(),
             "avg_price_eur_kwh": round(window.avg_price_eur_kwh, 5),
         }
         for window in windows

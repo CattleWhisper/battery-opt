@@ -18,7 +18,7 @@ regulatory terms and stay in Portuguese. Source tables:
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -215,6 +215,22 @@ def period(dt: datetime, calendars: Calendars = CALENDARS) -> Period:
     raise ValueError(msg)
 
 
+def interval_time(
+    day: date,
+    index: int,
+    tz: tzinfo = TZ_PORTUGAL,
+    interval: timedelta = _QUARTER,
+) -> datetime:
+    """
+    Aware start of a day's interval `index`, ELAPSED from local midnight.
+
+    The inverse of `quarter_index`. Adding to the local midnight instead
+    moves the wall clock, an hour off after a DST switch.
+    """
+    midnight = datetime(day.year, day.month, day.day, tzinfo=tz)
+    return (midnight.astimezone(UTC) + index * interval).astimezone(tz)
+
+
 def interval_starts(day: date, n: int, interval_hours: float = 0.25) -> list[datetime]:
     """
     Naive Portugal-legal-time starts of a day's `n` plan intervals.
@@ -225,13 +241,9 @@ def interval_starts(day: date, n: int, interval_hours: float = 0.25) -> list[dat
     midnight + i·interval; on a switch day it keeps the intervals after
     the switch on their true wall-clock hour.
     """
-    midnight = datetime(day.year, day.month, day.day, tzinfo=TZ_PORTUGAL)
-    origin = midnight.astimezone(UTC)
+    interval = timedelta(hours=interval_hours)
     return [
-        (origin + timedelta(hours=i * interval_hours))
-        .astimezone(TZ_PORTUGAL)
-        .replace(tzinfo=None)
-        for i in range(n)
+        interval_time(day, i, interval=interval).replace(tzinfo=None) for i in range(n)
     ]
 
 

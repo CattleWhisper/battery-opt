@@ -10,7 +10,7 @@ stretch as one period, never a fixed-duration clip out of it.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -22,6 +22,7 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.battery_opt.archive import async_archive_day
 from custom_components.battery_opt.const import (
     CONF_CAPACITY_KWH,
     CONF_PLAN_WEAR,
@@ -29,6 +30,7 @@ from custom_components.battery_opt.const import (
     CONF_WEAR_COST,
     DOMAIN,
 )
+from custom_components.battery_opt.prices_source import DaySeries
 
 if TYPE_CHECKING:
     from datetime import date
@@ -77,12 +79,13 @@ def _register_omie_stub(
         if (market_date - first_served).days >= days_available:
             msg = "data_not_available"
             raise ServiceValidationError(msg)
-        midnight = datetime(
-            market_date.year, market_date.month, market_date.day, tzinfo=cet
+        # In UTC, so a DST day gets its real 92 or 100 quarters.
+        start, end = (
+            datetime(day.year, day.month, day.day, tzinfo=cet).astimezone(UTC)
+            for day in (market_date, market_date + timedelta(days=1))
         )
         entries = []
-        for i in range(96):
-            start = midnight + timedelta(minutes=15 * i)
+        while start < end:
             local = start.astimezone(_TZ_LISBON)
             cheap = local.date() == cheap_day and 13 <= local.hour < 16
             entries.append(
@@ -92,6 +95,7 @@ def _register_omie_stub(
                     "price": -0.25 if cheap else 0.06,
                 }
             )
+            start += timedelta(minutes=15)
         return {"pt": entries}
 
     hass.services.async_register(
@@ -283,3 +287,58 @@ async def test_min_duration_that_does_not_fit_the_bounds_raises(
             hass,
             {"after": "10:00", "before": "11:00", "min_duration": "02:00:00"},
         )
+
+
+@pytest.mark.parametrize(
+    ("day", "offset"), [("2026-03-29", "+01:00"), ("2026-10-25", "+00:00")]
+)
+@pytest.mark.parametrize("ask", ["today", "tomorrow"])
+async def test_a_dst_day_keeps_the_real_hours(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    day: str,
+    offset: str,
+    ask: str,
+) -> None:
+    """Both the reported times and the `after`/`before` bounds."""
+    await hass.config.async_set_time_zone("Europe/Lisbon")
+    switch = datetime.fromisoformat(f"{day}T12:00:00+00:00")
+    freezer.move_to(switch - timedelta(days=ask == "tomorrow"))
+    _register_omie_stub(hass, days_available=2, cheap_day=switch.date())
+    await _setup_entry(hass)
+
+    response = await _get_best_periods(hass, {"day": ask})
+    assert [(p["start"], p["end"]) for p in response["periods"]] == [
+        (f"{day}T13:00:00{offset}", f"{day}T16:00:00{offset}")
+    ]
+    response = await _get_best_periods(
+        hass, {"day": ask, "after": "14:00", "before": "15:30"}
+    )
+    assert response["day"] == day
+    assert [(p["start"], p["end"]) for p in response["periods"]] == [
+        (f"{day}T14:00:00{offset}", f"{day}T15:30:00{offset}")
+    ]
+
+
+async def test_a_dst_day_bounds_the_history_by_the_clock(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """14:00 is quarter 52 on the switch day, but 56 on the day before."""
+    await hass.config.async_set_time_zone("Europe/Lisbon")
+    freezer.move_to("2026-03-29T12:00:00+00:00")
+    today = dt_util.now().date()
+    prices = [0.06] * 96
+    prices[54] = -9.0  # 13:30, outside the bounds
+    prices[60] = -5.0  # 15:00, inside
+    await async_archive_day(
+        hass,
+        today - timedelta(days=1),
+        DaySeries(omie_points=(), delivered_eur_kwh=tuple(prices), padded=False),
+    )
+    _register_omie_stub(hass, days_available=2, cheap_day=today)
+    await _setup_entry(hass)
+
+    response = await _get_best_periods(hass, {"after": "14:00", "before": "15:30"})
+    # min + 30% of the range, with the minimum at -5.0 and a maximum near 0.
+    assert response["threshold_price_eur_kwh"] == pytest.approx(-3.5, abs=0.1)

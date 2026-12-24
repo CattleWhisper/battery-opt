@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
-from .calendar import TZ_PORTUGAL, period
+from .calendar import TZ_PORTUGAL, interval_time, period
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -206,12 +206,10 @@ def schedule_segments(
     Returns `[{"start", "end", "direction", "power_w"}, ...]`:
     consecutive intervals merge while both the direction
     ("charge"/"discharge") and the rounded power hold; hold intervals
-    produce no segment. Times are the vectors' own wall-clock
-    convention localised to `tz`, ISO 8601 with offset — so lists
-    built for consecutive days concatenate into one multi-day
-    schedule.
+    produce no segment. Times are the real ones in `tz`, also on a DST
+    day (`interval_time`), ISO 8601 with offset — so lists built for
+    consecutive days concatenate into one multi-day schedule.
     """
-    midnight = datetime(day.year, day.month, day.day, tzinfo=tz)
     actions: list[tuple[str, float] | None] = []
     for charge, discharge in zip(charge_w, discharge_w, strict=True):
         if charge > 0:
@@ -222,8 +220,8 @@ def schedule_segments(
             actions.append(None)
     return [
         {
-            "start": (midnight + start * interval).isoformat(),
-            "end": (midnight + end * interval).isoformat(),
+            "start": interval_time(day, start, tz, interval).isoformat(),
+            "end": interval_time(day, end, tz, interval).isoformat(),
             "direction": direction,
             "power_w": power,
         }
@@ -254,17 +252,14 @@ def price_segments(
     label by the contract's own groups (bi: vazio / fora_de_vazio,
     simples: simples).
     """
-    # Naive = Portugal legal time, the calendar API contract.
-    naive_midnight = datetime(day.year, day.month, day.day)  # noqa: DTZ001
     values: list[tuple[float, str]] = [
-        (round(p, 5), period_of(naive_midnight + i * interval))
+        (round(p, 5), period_of(interval_time(day, i, interval=interval)))
         for i, p in enumerate(prices_eur_kwh)
     ]
-    midnight = naive_midnight.replace(tzinfo=tz)
     return [
         {
-            "start": (midnight + start * interval).isoformat(),
-            "end": (midnight + end * interval).isoformat(),
+            "start": interval_time(day, start, tz, interval).isoformat(),
+            "end": interval_time(day, end, tz, interval).isoformat(),
             "price_eur_kwh": value,
             "tar_period": tar,
         }

@@ -8,7 +8,7 @@ single-day cost function the backtest (Task 6) will reuse.
 """
 
 import itertools
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -246,3 +246,57 @@ def test_load_above_the_ceiling_only_rules_out_charging() -> None:
     assert validate_plan(idle, load, solar, params) == []
     busy = Plan(charge_w=(100.0, 0.0), discharge_w=(0.0, 0.0))
     assert any(v.startswith("C-3[0]") for v in validate_plan(busy, load, solar, params))
+
+
+# Spring: 01:00 becomes 02:00, 92 quarters. Autumn: 02:00 becomes
+# 01:00, 100 quarters. Noon is quarter 44 and 52, not 48.
+DST_DAYS = [
+    (date(2026, 3, 29), 92, 44, "+00:00", "+01:00"),
+    (date(2026, 10, 25), 100, 52, "+01:00", "+00:00"),
+]
+
+
+@pytest.mark.parametrize(("day", "n", "noon", "before", "after"), DST_DAYS)
+def test_schedule_segments_keep_the_real_hours_on_a_dst_day(
+    day: date, n: int, noon: int, before: str, after: str
+) -> None:
+    """Hours after the switch are the clock's, and the day ends at midnight."""
+    charge = [0.0] * n
+    charge[0:2] = [2000.0] * 2
+    charge[noon : noon + 4] = [1000.0] * 4
+    discharge = [0.0] * n
+    discharge[-4:] = [500.0] * 4
+    segments = schedule_segments(day, charge, discharge)
+    assert [(s["start"], s["end"]) for s in segments] == [
+        (f"{day}T00:00:00{before}", f"{day}T00:30:00{before}"),
+        (f"{day}T12:00:00{after}", f"{day}T13:00:00{after}"),
+        (f"{day}T23:00:00{after}", f"{day + timedelta(days=1)}T00:00:00{after}"),
+    ]
+
+
+def test_the_repeated_autumn_hour_is_told_apart() -> None:
+    """01:00-02:00 happens twice; the offset says which one."""
+    charge = [0.0] * 100
+    charge[4:8] = [1000.0] * 4
+    charge[8:12] = [2000.0] * 4
+    segments = schedule_segments(date(2026, 10, 25), charge, [0.0] * 100)
+    assert [(s["start"], s["end"]) for s in segments] == [
+        ("2026-10-25T01:00:00+01:00", "2026-10-25T01:00:00+00:00"),
+        ("2026-10-25T01:00:00+00:00", "2026-10-25T02:00:00+00:00"),
+    ]
+
+
+@pytest.mark.parametrize(("day", "n", "noon", "before", "after"), DST_DAYS)
+def test_price_segments_keep_the_real_hours_on_a_dst_day(
+    day: date, n: int, noon: int, before: str, after: str
+) -> None:
+    """The TAR period must be the one in force at the labelled time."""
+    prices = [0.10] * noon + [0.20] * (n - noon)
+    segments = price_segments(day, prices)
+    assert segments[0]["start"] == f"{day}T00:00:00{before}"
+    assert segments[-1]["end"] == f"{day + timedelta(days=1)}T00:00:00{after}"
+    step = next(s for s in segments if s["price_eur_kwh"] == 0.20)
+    assert step["start"] == f"{day}T12:00:00{after}"
+    for segment in segments:
+        start = datetime.fromisoformat(str(segment["start"]))
+        assert segment["tar_period"] == period(start)

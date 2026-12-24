@@ -20,7 +20,7 @@ other day).
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 import voluptuous as vol
@@ -38,6 +38,7 @@ from .const import (
     DOMAIN,
 )
 from .core.appliance import cheap_periods, price_cutoff
+from .core.calendar import quarter_index
 
 if TYPE_CHECKING:
     from datetime import date, time
@@ -70,13 +71,14 @@ _GET_BEST_PERIODS_SCHEMA = vol.Schema(
 )
 
 
-def _quarter_of(moment: time) -> int:
-    return (moment.hour * 60 + moment.minute) // _QUARTER_MINUTES
+def _quarter_of(day: date, moment: time) -> int:
+    """Index of the quarter of `day` containing a clock time."""
+    return quarter_index(datetime.combine(day, moment))
 
 
-def _quarter_ceil(moment: time) -> int:
-    minutes = moment.hour * 60 + moment.minute
-    return -(-minutes // _QUARTER_MINUTES)
+def _quarter_ceil(day: date, moment: time) -> int:
+    """Index of the first quarter of `day` starting at or after a clock time."""
+    return _quarter_of(day, moment) + (moment.minute % _QUARTER_MINUTES > 0)
 
 
 def _loaded_coordinator(hass: HomeAssistant) -> BatteryOptCoordinator:
@@ -131,8 +133,16 @@ def async_setup_services(hass: HomeAssistant) -> None:
         threshold_fraction = call.data["threshold"] / 100.0
         after: time | None = call.data.get("after")
         before: time | None = call.data.get("before")
-        first_quarter = _quarter_ceil(after) if after is not None else 0
-        last_quarter = _quarter_of(before) if before is not None else len(prices)
+
+        def bounds(day: date) -> tuple[int, int | None]:
+            return (
+                0 if after is None else _quarter_ceil(day, after),
+                None if before is None else _quarter_of(day, before),
+            )
+
+        first_quarter, last_quarter = bounds(target)
+        if last_quarter is None:
+            last_quarter = len(prices)
         if min(last_quarter, len(prices)) - first_quarter < min_quarters:
             msg = "min_duration does not fit between `after` and `before`"
             raise ServiceValidationError(msg)
@@ -150,8 +160,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
             hass,
             dt_util.now().date(),
             BEST_PERIODS_LOOKBACK_DAYS,
-            first_quarter,
-            bound_hi,
+            bounds,
             tariff_key=coordinator.tariff.key,
         )
         reference.extend(prices[first_quarter:bound_hi])
