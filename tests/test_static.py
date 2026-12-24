@@ -9,6 +9,7 @@ verify structure and constraint compliance.
 """
 
 import dataclasses
+import inspect
 import random
 from datetime import date, datetime, timedelta
 
@@ -118,9 +119,15 @@ def test_weekend_days_do_nothing() -> None:
 
 
 def test_takes_no_prices() -> None:
-    """The signature itself: day, load, solar, params - nothing else."""
-    plan = static_plan(date(2026, 1, 15), FLAT_LOAD, NO_SOLAR, PARAMS)
-    assert len(plan) == N
+    """The signature itself: nothing in it can carry a price."""
+    assert list(inspect.signature(static_plan).parameters) == [
+        "day",
+        "load_w",
+        "solar_w",
+        "params",
+        "calendars",
+        "tariff",
+    ]
 
 
 def test_respects_constraints_over_random_days() -> None:

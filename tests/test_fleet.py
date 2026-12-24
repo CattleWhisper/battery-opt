@@ -25,6 +25,7 @@ from custom_components.battery_opt.driver import (
 from custom_components.battery_opt.fleet import (
     battery_units,
     fleet_power_sensors,
+    fleet_soc_sensors,
     limit_ready,
 )
 
@@ -178,6 +179,7 @@ class _FakeEntry:
     data: dict[str, Any] = field(default_factory=dict)
     options: dict[str, Any] = field(default_factory=dict)
     subentries: dict[str, _FakeSubentry] = field(default_factory=dict)
+    version: int = 1
 
 
 def _subentry(subentry_id: str, data: dict[str, Any]) -> _FakeSubentry:
@@ -218,6 +220,20 @@ def test_battery_units_legacy_flat_group_is_one_unit() -> None:
     assert len(units) == 1
     assert units[0].capacity_kwh == 5.0
     assert battery_units(_FakeEntry()) == []
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_a_deleted_battery_does_not_come_back(version: int) -> None:
+    """After migration the parent keys are leftovers, never a battery."""
+    leftovers = {
+        **BATTERY_KEYS,
+        "battery_power_sensor": "sensor.m1_power",
+        "soc_sensor": "sensor.m1_soc",
+    }
+    entry = _FakeEntry(data=leftovers, version=version)
+    assert battery_units(entry) == []
+    assert fleet_power_sensors(entry) == []
+    assert fleet_soc_sensors(entry) == []
 
 
 def test_fleet_power_sensors_all_or_nothing() -> None:
@@ -282,3 +298,19 @@ def test_limit_ready_needs_every_unit_complete() -> None:
         partial = {k: v for k, v in full.items() if k != missing}
         assert limit_ready(battery_units(_FakeEntry(data=partial))) is False
     assert limit_ready([]) is False
+
+
+@pytest.mark.parametrize("unavailable_first", [True, False])
+async def test_an_unavailable_unit_outranks_a_transient_failure(
+    unavailable_first: bool,  # noqa: FBT001
+) -> None:
+    """Whatever the order, health must hear the worst of the two."""
+    units = [
+        _FailingDriver(DriverUnavailableError("3 consecutive")),
+        _FailingDriver(DriverError("one failure")),
+    ]
+    if not unavailable_first:
+        units.reverse()
+    fleet = FleetDriver(units, [5.0, 5.0], unit_max_w=UNIT_MAX_W)
+    with pytest.raises(DriverUnavailableError):
+        await fleet.set_state("hold")

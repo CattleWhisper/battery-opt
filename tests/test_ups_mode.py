@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+import pytest
 import voluptuous as vol
 from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.helpers import config_validation as cv
@@ -223,19 +224,23 @@ async def test_a_ups_day_does_not_advance_the_greedy_chain(
 
     The greedy chains its own end across days. A UPS day ends
     somewhere near full and has nothing to say about where the greedy
-    would have been, so recording it would corrupt the chain the
-    moment the owner switched back. Observable as the greedy's start
-    SoC surviving the round trip unchanged.
+    would have been: switching the mode off the next day resumes from
+    the last arbitrage day's end.
     """
     freezer.move_to(WINTER_WEDNESDAY)
     entry = await _setup(hass)
     coordinator = entry.runtime_data.coordinator
-    before = coordinator.data["plan_soc_kwh"][0]
+    greedy_end = coordinator.data["plan_soc_kwh"][-1]
 
     await _set_ups(hass, on=True)
+    assert coordinator.data["plan_soc_kwh"][-1] > greedy_end + 1.0
+    # Straight to the next day's arbitrage: a UPS refresh on the new day
+    # would start it at the floor, where the greedy ends anyway.
+    freezer.tick(timedelta(days=1))
     await _set_ups(hass, on=False)
 
-    assert coordinator.data["plan_soc_kwh"][0] == before
+    assert coordinator.data["fallback"] is None
+    assert coordinator.data["plan_soc_kwh"][0] == pytest.approx(greedy_end, abs=1e-3)
 
 
 async def test_ups_mode_survives_a_restart(

@@ -151,3 +151,25 @@ async def test_captured_seed_is_pinned_for_the_rest_of_the_day(
     freezer.move_to(_AFTERNOON)
     hass.states.async_set(SOC, "12")
     assert coordinator.measured_start_soc_kwh(day) == pytest.approx(2.2)
+
+
+async def test_the_recorded_seed_never_falls_below_the_floor(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """27% of 5.12 kWh is 1.3824; and the floor may be raised later."""
+    freezer.move_to(_JUST_AFTER_MIDNIGHT)
+    hass.states.async_set(SOC, "5")
+    await hass.config.async_set_time_zone("Europe/Lisbon")
+    data = {**PARAMETERS, CONF_CAPACITY_KWH: 5.12, CONF_SOC_SENSOR: SOC}
+    entry = MockConfigEntry(domain=DOMAIN, data=data)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = _coordinator(entry)
+    day = coordinator.data["plan_date"]
+    for floor_pct in (27.0, 40.0):
+        hass.config_entries.async_update_entry(
+            entry, data={**data, CONF_RESERVE_FLOOR_PCT: floor_pct}
+        )
+        seed = coordinator.measured_start_soc_kwh(day)
+        assert seed >= coordinator.battery_params.cap_min_kwh

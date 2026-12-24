@@ -11,17 +11,11 @@ job (archive + MAE, decisions 5 and 7), preferring the load archive
 over the adapter on a shared date (Stage 2), and the same-day
 intraday correction (Stage 3) — all owner 2026-08-27, forecast-
 accuracy hardening.
-
-`_clean_load_archive_dir` mirrors test_archive.py's `_clean_archive_dir`:
-`hass.config.path()` is one fixed dir reused across every test *run*,
-not per-test, so a test that archives a load day must wipe first or
-risk a later run's assertion seeing a stale file.
 """
 
 from __future__ import annotations
 
 import json
-import shutil
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -50,6 +44,7 @@ from custom_components.battery_opt.load_history import LOOKBACK_DAYS
 if TYPE_CHECKING:
     from datetime import date
 
+    from freezegun.api import FrozenDateTimeFactory
     from homeassistant.core import HomeAssistant
 
 PARAMETERS = {
@@ -60,12 +55,6 @@ PARAMETERS = {
 }
 
 _LOAD_SAMPLES_TARGET = "custom_components.battery_opt.coordinator.async_load_samples"
-
-
-@pytest.fixture(autouse=True)
-def _clean_load_archive_dir(hass: HomeAssistant) -> None:
-    """Start every test in this file with no pre-existing load-archive files."""
-    shutil.rmtree(Path(hass.config.path(LOAD_ARCHIVE_SUBDIR)), ignore_errors=True)
 
 
 def _same_weekday_samples(
@@ -113,7 +102,9 @@ async def test_forecast_load_vector_uses_history_when_meter_configured(
     assert result == [2000.0] * 96
 
 
-async def test_advisory_plan_input_reflects_the_forecast(hass: HomeAssistant) -> None:
+async def test_advisory_plan_input_reflects_the_forecast(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
     """
     The advisory plan actually consumes the forecast, not just BASE_LOAD_W.
 
@@ -121,6 +112,8 @@ async def test_advisory_plan_input_reflects_the_forecast(hass: HomeAssistant) ->
     ponta discharge toward zero net load, distinguishing it from the
     BASE_LOAD_W-flat default used without a meter.
     """
+    # A weekday: weekends have no ponta, so nothing discharges anyway.
+    freezer.move_to("2026-01-14T20:00:00+00:00")
     today = dt_util.now().date()
     samples = _same_weekday_samples(today, watts=1.0)  # ~nothing to discharge
     entry = MockConfigEntry(
@@ -139,7 +132,7 @@ async def test_advisory_plan_input_reflects_the_forecast(hass: HomeAssistant) ->
     # charge into ponta and discharges at exactly the 1 W net load
     # (zero-export) — still the forecast's cap, never BASE_LOAD_W's.
     assert coordinator.data["fallback"] == "static"
-    assert max(coordinator.data["plan_discharge_w"]) <= 1.0
+    assert 0.0 < max(coordinator.data["plan_discharge_w"]) <= 1.0
     # In the fallback the published plan IS the static baseline, and
     # there is no greedy to overlay.
     assert coordinator.data["static_charge_w"] == coordinator.data["plan_charge_w"]

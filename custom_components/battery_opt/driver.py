@@ -176,7 +176,7 @@ class MarstekDriver(BatteryDriver):
         self._failures += 1
         if self._failures >= MAX_CONSECUTIVE_FAILURES:
             return DriverUnavailableError(
-                f"{self._failures} consecutive driver failures"
+                f"{self._failures} consecutive driver failures, last: {cause}"
             )
         return DriverError(str(cause))
 

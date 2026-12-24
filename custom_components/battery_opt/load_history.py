@@ -170,7 +170,9 @@ async def async_load_samples(
     rows_by_id = await recorder.async_add_executor_job(
         statistics_during_period,
         hass,
-        start,
+        # One hour more: an energy hour is the difference to the one
+        # before it, and the first hour of the window needs that too.
+        start - timedelta(hours=1),
         end,
         {entity_id},
         "hour",
@@ -184,4 +186,4 @@ async def async_load_samples(
         if kind == "power"
         else _hourly_watts_energy(rows, unit)
     )
-    return _group_into_day_samples(hourly)
+    return _group_into_day_samples([point for point in hourly if point[0] >= start])

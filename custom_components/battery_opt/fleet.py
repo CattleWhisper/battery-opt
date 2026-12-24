@@ -41,6 +41,10 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 
+# Entry schema from which batteries are subentries (ADR-0009).
+_SUBENTRY_VERSION = 2
+
+
 @dataclass(frozen=True)
 class BatteryUnit:
     """One battery: its control entities and physical parameters."""
@@ -73,13 +77,31 @@ def _unit_from(data: Mapping[str, Any]) -> BatteryUnit:
     )
 
 
+def _has_flat_battery(merged: Mapping[str, Any]) -> bool:
+    return all(merged.get(key) for key in BATTERY_ENTITY_KEYS)
+
+
+def _parent_sensor(entry: Any, key: str) -> list[str]:
+    """
+    Return the parent entry's own sensor, for an entry without units.
+
+    Beside a whole flat battery group it is that battery's: migration
+    moved the battery to a subentry, and the owner deleted it.
+    """
+    merged = {**entry.data, **entry.options}
+    sensor = merged.get(key)
+    return [sensor] if sensor and not _has_flat_battery(merged) else []
+
+
 def battery_units(entry: Any) -> list[BatteryUnit]:
     """
     Return the fleet: subentries first, the legacy flat group second.
 
     Subentries WIN outright — once a `battery` subentry exists, any
     battery keys still sitting on the parent entry (pre-migration
-    leftovers, stale options) are ignored, never merged.
+    leftovers, stale options) are ignored, never merged. From schema 2
+    on they are ignored even with no subentry left: deleting the
+    battery must not bring the old one back.
     """
     subentries = sorted(
         (
@@ -97,7 +119,7 @@ def battery_units(entry: Any) -> list[BatteryUnit]:
     if units:
         return units
     merged = {**entry.data, **entry.options}
-    if all(merged.get(key) for key in BATTERY_ENTITY_KEYS):
+    if entry.version < _SUBENTRY_VERSION and _has_flat_battery(merged):
         return [_unit_from(merged)]
     return []
 
@@ -116,9 +138,7 @@ def fleet_power_sensors(entry: Any) -> list[str]:
     if units:
         sensors = [unit.power_sensor for unit in units]
         return [s for s in sensors if s] if all(sensors) else []
-    merged = {**entry.data, **entry.options}
-    sensor = merged.get(CONF_BATTERY_POWER_SENSOR)
-    return [sensor] if sensor else []
+    return _parent_sensor(entry, CONF_BATTERY_POWER_SENSOR)
 
 
 def fleet_soc_sensors(entry: Any) -> list[str]:
@@ -136,9 +156,7 @@ def fleet_soc_sensors(entry: Any) -> list[str]:
     if units:
         sensors = [unit.soc_sensor for unit in units]
         return [s for s in sensors if s] if all(sensors) else []
-    merged = {**entry.data, **entry.options}
-    sensor = merged.get(CONF_SOC_SENSOR)
-    return [sensor] if sensor else []
+    return _parent_sensor(entry, CONF_SOC_SENSOR)
 
 
 def limit_ready(units: list[BatteryUnit]) -> bool:

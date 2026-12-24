@@ -103,14 +103,10 @@ class BatteryOptRuntime:
 
 
 def _read_power_w(hass: HomeAssistant, entity_id: str) -> float | None:
-    """Parse a power sensor state; None when unavailable/non-numeric."""
-    state = hass.states.get(entity_id)
-    if state is None:
-        return None
-    try:
-        return float(state.state)
-    except ValueError:
-        return None
+    """Power sensor reading in W; None when unavailable/non-numeric."""
+    from .readings import power_w  # noqa: PLC0415
+
+    return power_w(hass.states.get(entity_id))
 
 
 type BatteryOptConfigEntry = ConfigEntry[BatteryOptRuntime]
@@ -306,8 +302,8 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     The flat battery entity group — plus the per-unit physical
     parameters (capacity, standby self-discharge) and the unit's power
     sensor — moves into a `battery` subentry. The parent keys are left
-    in place but ignored from then on (`battery_units`: subentries win
-    outright); planning-only entries just get the version bump, and
+    in place but ignored from then on (`battery_units`), even if the
+    subentry is deleted later; planning-only entries just get the version bump, and
     their parent-level values remain the no-subentry fallback.
 
     v2 -> v3 (ADR-0012): the tariff axes are written with the contract

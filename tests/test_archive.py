@@ -1,23 +1,13 @@
 """
 Tests for the daily price and load archives (archive.py, plan Tasks 10-11).
 
-Runs under pytest-homeassistant-custom-component: `hass.config.path()`
-resolves into the plugin's `testing_config` dir. NOT a fresh tmp dir
-per test, despite appearances — it is one fixed path reused across
-every test *run* (`get_test_config_dir()` has no per-test uniqueness),
-so files a test writes under it outlive that test and can leak into a
-later run's "archive is empty" assertions. `_clean_archive_dir` below
-wipes both archive subdirs before each test in this file for that
-reason (owner 2026-08-27, found while adding the recent-prices pool
-tests; extended to the load subdir when async_recent_load_days landed
-in the same session — tests/test_load_forecast_integration.py's own
-load-archive assertions had no equivalent cleanup).
+Each test has its own config folder (`hass_config_dir` in conftest.py),
+so `hass.config.path()` starts empty and is never shared.
 """
 
 from __future__ import annotations
 
 import json
-import shutil
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -27,7 +17,6 @@ import pytest
 
 from custom_components.battery_opt.archive import (
     ARCHIVE_SUBDIR,
-    LOAD_ARCHIVE_SUBDIR,
     async_archive_day,
     async_archive_load_day,
     async_recent_delivered_prices,
@@ -41,13 +30,6 @@ if TYPE_CHECKING:
 
 TZ = ZoneInfo("Europe/Lisbon")
 DAY = date(2026, 7, 15)
-
-
-@pytest.fixture(autouse=True)
-def _clean_archive_dir(hass: HomeAssistant) -> None:
-    """Start every test in this file with no pre-existing archive files."""
-    shutil.rmtree(Path(hass.config.path(ARCHIVE_SUBDIR)), ignore_errors=True)
-    shutil.rmtree(Path(hass.config.path(LOAD_ARCHIVE_SUBDIR)), ignore_errors=True)
 
 
 def _series(*, padded: bool, price_eur_kwh: float, omie_eur_mwh: float) -> DaySeries:

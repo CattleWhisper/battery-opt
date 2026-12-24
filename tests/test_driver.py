@@ -120,17 +120,20 @@ def test_backstop_skipped_when_entity_not_configured() -> None:
     assert len(hass.services.calls) == 3
 
 
-def test_backstop_clamps_to_the_upstream_number_range() -> None:
+@pytest.mark.parametrize(("target", "written"), [(5.0, 10.0), (105.0, 100.0)])
+def test_backstop_clamps_to_the_upstream_number_range(
+    target: float, written: float
+) -> None:
     """charge_to_soc is a 10-100 % number upstream; clamp both ends."""
     hass = _hass()
     driver = MarstekDriver(hass, ENTITIES_FULL)
-    asyncio.run(driver.set_state("charge", charge_power_w=500.0, target_soc_pct=5.0))
+    asyncio.run(driver.set_state("charge", charge_power_w=500.0, target_soc_pct=target))
     backstop = next(
         data["value"]
         for _, _, data in hass.services.calls
         if data["entity_id"] == "number.marstek_charge_to_soc"
     )
-    assert backstop == 10.0
+    assert backstop == written
 
 
 def test_charge_requires_a_power_setpoint() -> None:
@@ -251,8 +254,9 @@ def test_success_resets_the_failure_counter() -> None:
     for fail_batch in (2, 2):
         hass.services.fail_next = fail_batch
         for _ in range(fail_batch):
-            with pytest.raises(DriverError):
+            with pytest.raises(DriverError) as caught:
                 asyncio.run(driver.set_charge_power(500.0))
+            assert type(caught.value) is DriverError
         asyncio.run(driver.set_charge_power(500.0))  # success resets
     assert len(hass.services.calls) == 2
 
@@ -287,9 +291,13 @@ def test_cutoff_write_rejection_is_non_fatal_and_uncounted() -> None:
     hass.services.fail_next = 2
     driver = MarstekDriver(hass, ENTITIES_FULL)
     assert asyncio.run(driver.write_soc_cutoffs(27.0, 100.0)) is False
-    # The failure counter must be untouched: three normal calls now
-    # must NOT escalate to DriverUnavailableError on the first.
-    asyncio.run(driver.set_charge_power(500.0))
+    # The failure counter must be untouched: two real failures are
+    # still below the limit of three.
+    hass.services.fail_next = 2
+    for _ in range(2):
+        with pytest.raises(DriverError) as caught:
+            asyncio.run(driver.set_charge_power(500.0))
+        assert type(caught.value) is DriverError
 
 
 def test_fake_driver_records_the_call_sequence() -> None:

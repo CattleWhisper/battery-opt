@@ -18,9 +18,12 @@ deviation beyond ±10% is flagged in the body (spec Task 13). The
 coordinator listener keeps each day's forecast saving recorded in the
 ledger, so the comparison needs no end-of-day capture race.
 
-A gap between power samples longer than MAX_SAMPLE_GAP_S contributes
-nothing: holding a stale power reading over a long outage would
-fabricate energy.
+A sensor may report only when its value changes, so silence is not an
+outage: a timer books the held power every five minutes, for as long as
+the sensors are available. Its instants include every quarter boundary
+and midnight, and an interval carries the price of its start, so no
+energy is priced or dated in the wrong quarter. MAX_SAMPLE_GAP_S only
+guards against the timer itself not running (a suspended host).
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .core.reporting import MonthLedger, RealisedDay
+from .readings import power_w
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -47,19 +51,9 @@ if TYPE_CHECKING:
     from .coordinator import BatteryOptCoordinator
 
 _STORE_VERSION = 1
-_BAD_STATES = frozenset({"unavailable", "unknown", "none", ""})
 
-# Longer sample gaps integrate as zero — the sensor was gone, not flat.
+# Longer gaps integrate as zero: the timer below was not running.
 MAX_SAMPLE_GAP_S = 900.0
-
-
-def _state_value(raw: str) -> float | None:
-    if raw.lower() in _BAD_STATES:
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        return None
 
 
 class RealisedTracker:
@@ -88,6 +82,7 @@ class RealisedTracker:
         self.ledger = MonthLedger(month=now.date().isoformat()[:7])
         self._last_power_w: dict[str, float | None] = dict.fromkeys(entity_ids)
         self._last_sample_at: datetime | None = None
+        self._last_price: float | None = None
         self._unsubs: list[Callable[[], None]] = []
 
     def _total_power_w(self) -> float | None:
@@ -116,14 +111,15 @@ class RealisedTracker:
         for entity_id in self.entity_ids:
             current = self.hass.states.get(entity_id)
             if current is not None:
-                self._last_power_w[entity_id] = _state_value(current.state)
+                self._last_power_w[entity_id] = power_w(current)
                 self._last_sample_at = dt_util.utcnow()
+        self._last_price = self._coordinator.current_price_eur_kwh()
         self._unsubs = [
             async_track_state_change_event(
                 self.hass, self.entity_ids, self._handle_state_change
             ),
             async_track_time_change(
-                self.hass, self._handle_midnight, hour=0, minute=0, second=0
+                self.hass, self._handle_timer, minute="/5", second=0
             ),
             self._coordinator.async_add_listener(self._handle_coordinator_update),
         ]
@@ -173,7 +169,7 @@ class RealisedTracker:
             # of it into the new day.
 
     @callback
-    def _handle_midnight(self, _now: Any) -> None:
+    def _handle_timer(self, _now: Any) -> None:
         self._integrate(dt_util.utcnow())
         self._maybe_roll_day()
         self._save()
@@ -192,6 +188,10 @@ class RealisedTracker:
     def _integrate(self, now: datetime) -> None:
         """Book the held fleet total over the interval ending now."""
         total_w = self._total_power_w()
+        price_now = self._coordinator.current_price_eur_kwh()
+        # Just after midnight today's prices may still be loading.
+        price = price_now if self._last_price is None else self._last_price
+        self._last_price = price_now
         if total_w is None or self._last_sample_at is None:
             self._last_sample_at = now
             return
@@ -204,7 +204,7 @@ class RealisedTracker:
         self.state.add_interval(
             -total_w,
             elapsed_s / 3600.0,
-            self._coordinator.current_price_eur_kwh(),
+            price,
         )
 
     @callback
@@ -214,6 +214,6 @@ class RealisedTracker:
         if new_state is None:
             return
         self._integrate(dt_util.utcnow())
-        self._last_power_w[event.data["entity_id"]] = _state_value(new_state.state)
+        self._last_power_w[event.data["entity_id"]] = power_w(new_state)
         self._save()
         self._on_change()

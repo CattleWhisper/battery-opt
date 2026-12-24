@@ -241,48 +241,67 @@ def test_driver_unavailable_goes_unhealthy_then_recovers() -> None:
     """
     Three-strike failure: healthy off, notified once, then recovery.
 
-    A later fully-successful tick restores healthy — and replays the
-    full transition, because the commanded state became unknown.
+    The failure hits a state CHANGE after a successful command: an
+    unchanged state makes no driver call to fail. The battery's state
+    is unknown from then on, so even the state commanded before the
+    failure is sent again.
     """
     driver = FlakyDriver()
     notifications: list[str] = []
     executor = _executor(driver, notifications=notifications)
+    hold = ("set_state", ("hold", None, None))
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 23, 45)))
+    assert driver.calls == [hold]
     driver.fail_with = DriverUnavailableError
+    asyncio.run(executor.tick(datetime(2026, 1, 16, 0, 0)))  # to charge
+    asyncio.run(executor.tick(datetime(2026, 1, 16, 0, 15)))
+    assert executor.healthy is False
+    assert len(notifications) == 1
+    assert "injected failure" in notifications[0]
+    driver.fail_with = None
+    asyncio.run(executor.tick(datetime(2026, 1, 16, 13, 0)))  # hold again
+    assert executor.healthy is True
+    assert driver.calls == [hold, hold]
+    # A second failure after recovery notifies again.
+    driver.fail_with = DriverUnavailableError
+    asyncio.run(executor.tick(datetime(2026, 1, 17, 0, 0)))
+    asyncio.run(executor.tick(datetime(2026, 1, 19, 0, 0)))
+    assert len(notifications) == 2
+
+
+def test_a_failure_on_the_very_first_tick_notifies() -> None:
+    """Health that was never on can still be lost."""
+    driver = FlakyDriver()
+    driver.fail_with = DriverUnavailableError
+    notifications: list[str] = []
+    executor = _executor(driver, notifications=notifications)
     asyncio.run(executor.tick(datetime(2026, 1, 15, 13, 0)))
     assert executor.healthy is False
-    assert len(notifications) == 1  # first-ever failure notifies too
-    driver.fail_with = None
-    asyncio.run(executor.tick(datetime(2026, 1, 15, 13, 15)))
-    assert executor.healthy is True
-    assert driver.calls[-1] == ("set_state", ("hold", None, None))
-    # A second failure after recovery notifies again — forced through
-    # a state CHANGE (midnight rollover into the charge window),
-    # because an unchanged state makes no driver call to fail.
-    driver.fail_with = DriverUnavailableError
-    asyncio.run(executor.tick(datetime(2026, 1, 16, 0, 0)))
-    assert len(notifications) == 2
+    assert len(notifications) == 1
 
 
 def test_transient_driver_error_stays_healthy_and_replays() -> None:
     """One or two failures (below the driver's limit) do not flip health."""
     driver = FlakyDriver()
     executor = _executor(driver)
-    asyncio.run(executor.tick(datetime(2026, 1, 15, 13, 0)))  # healthy baseline
+    hold = ("set_state", ("hold", None, None))
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 23, 45)))
     driver.fail_with = DriverError
-    asyncio.run(executor.tick(datetime(2026, 1, 15, 13, 15)))
+    asyncio.run(executor.tick(datetime(2026, 1, 16, 0, 0)))  # to charge
+    assert driver.calls == [hold]
     assert executor.healthy is True  # retry next tick; the driver counts
     driver.fail_with = None
-    asyncio.run(executor.tick(datetime(2026, 1, 15, 13, 30)))
     # Commanded state was forgotten on the failure → full replay.
-    assert driver.calls[-1] == ("set_state", ("hold", None, None))
+    asyncio.run(executor.tick(datetime(2026, 1, 16, 13, 0)))
+    assert driver.calls == [hold, hold]
 
 
-def test_plan_rebuilds_on_date_change_seeded_at_the_floor() -> None:
+def test_plan_rebuilds_on_date_change_with_the_chained_seed() -> None:
     """
-    Midnight rollover: a fresh plan starts at the reserve floor.
+    Midnight rollover: a fresh plan, seeded by virtual day-chaining.
 
-    No live SoC seed (owner decision 2026-08-07): the plan is a
-    schedule, and both run-time magnitudes are closed loops.
+    In winter the previous weekday ends drained, so the chained seed
+    IS the reserve floor.
     """
     seen: list[tuple[object, float]] = []
 
@@ -796,18 +815,20 @@ def test_steady_readings_write_nothing() -> None:
 
 
 def test_an_unchanged_command_settles() -> None:
-    """Repeated ticks do not restart the battery reading's settling."""
+    """
+    Repeated ticks do not restart the battery reading's settling.
+
+    The battery gives 1700 W, a little over its 1500 W cap: a settled
+    reading shows the 4300 W house, a pending order only 4100 W.
+    """
     driver = FakeDriver()
     executor, limiter, clock = _limited(driver)
     _see(limiter, clock, 4300.0)
     asyncio.run(executor.tick(HOLD_AT))
-    for _ in range(5):
+    for _ in range(25):  # past the 60 s in which the first peak holds
         clock[0] += 4
-        limiter.observe(PowerSample(3000.0, -1300.0, clock[0], clock[0]))
+        limiter.observe(PowerSample(2600.0, -1700.0, clock[0], clock[0]))
         asyncio.run(executor.tick(HOLD_AT))
-    assert limiter.house_load_w == 4300.0
-    clock[0] += 61
-    limiter.observe(PowerSample(3000.0, -1300.0, clock[0], clock[0]))
     assert limiter.house_load_w == 4300.0
 
 

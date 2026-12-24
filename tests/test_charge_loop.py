@@ -73,15 +73,17 @@ def test_loop_is_inert_outside_charge() -> None:
 
 
 def test_deadband_swallows_meter_noise() -> None:
-    """A 90 W wiggle (< 100 W deadband) never reaches the register."""
+    """A 50 W step (< 100 W deadband) never reaches the register."""
     driver = FakeDriver()
     inputs = {"value": (1040.0, 0.0)}
     loop = _loop(driver, inputs, {"value": True})
     asyncio.run(loop.on_update(now=100.0))
     inputs["value"] = (2000.0, 0.0)  # 4400-2000=2400: 100 below, on the edge
     asyncio.run(loop.on_update(now=200.0))
-    inputs["value"] = (1990.0, 0.0)  # 2400 -> 2400 (floored): inside band
+    inputs["value"] = (2050.0, 0.0)  # 2350: 50 below the last write
     asyncio.run(loop.on_update(now=300.0))
+    inputs["value"] = (1950.0, 0.0)  # 2450: 50 above it
+    asyncio.run(loop.on_update(now=400.0))
     assert driver.calls == [
         ("set_charge_power", 2500.0),
         ("set_charge_power", 2400.0),

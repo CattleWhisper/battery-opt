@@ -207,7 +207,7 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         recorded = self._midnight_soc
         if recorded is not None and recorded.get("date") == day.isoformat():
-            return float(recorded["soc_kwh"])
+            return self._inside_envelope(float(recorded["soc_kwh"]))
         now = dt_util.now()
         if day != now.date() or not within_sync_window(now, SOC_SYNC_WINDOW_MINUTES):
             return None
@@ -215,14 +215,13 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not sensors:
             return None
         units = battery_units(self.entry)
-        params = self.battery_params
         # Pair each sensor with ITS unit's capacity so a mixed fleet
         # sums correctly; the legacy single-group entry has no units,
         # and then the whole virtual battery is the one capacity.
         capacities = (
             [unit.capacity_kwh for unit in units]
             if len(units) == len(sensors)
-            else [params.cap_usable_kwh]
+            else [self.battery_params.cap_usable_kwh]
         )
         measured = measured_soc_kwh(
             self.hass,
@@ -235,18 +234,29 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # C-4/C-5 are plan properties; the seed itself must sit inside
         # the modelled envelope or every trajectory built from it
         # starts out of bounds.
-        seed = min(max(measured, params.cap_min_kwh), params.cap_usable_kwh)
-        record = {"date": day.isoformat(), "soc_kwh": round(seed, 3)}
+        seed = self._inside_envelope(measured)
+        record = {"date": day.isoformat(), "soc_kwh": seed}
         self._midnight_soc = record
         self.hass.async_create_task(self._midnight_soc_store.async_save(record))
         _LOGGER.debug("Midnight SoC sync for %s: %.3f kWh", day, seed)
         return seed
 
+    def _inside_envelope(self, soc_kwh: float) -> float:
+        """
+        Clamp a seed between the reserve floor and the capacity.
+
+        Applied to recorded seeds too: older ones were rounded, some to
+        just below the floor, and the floor itself can be changed
+        during the day. A seed below it invalidates the whole plan.
+        """
+        params = self.battery_params
+        return min(max(soc_kwh, params.cap_min_kwh), params.cap_usable_kwh)
+
     def _record_greedy_day(self, day: date, start: float, end: float) -> None:
         record = {
             "date": day.isoformat(),
-            "start_soc_kwh": round(start, 3),
-            "end_soc_kwh": round(end, 3),
+            "start_soc_kwh": start,
+            "end_soc_kwh": end,
         }
         if record == self._greedy_day:
             return
@@ -270,7 +280,7 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._greedy_day is not None
             and self._greedy_day["date"] == today.isoformat()
         ):
-            return float(self._greedy_day["start_soc_kwh"])
+            return self._inside_envelope(float(self._greedy_day["start_soc_kwh"]))
         measured = self.measured_start_soc_kwh(today)
         if measured is not None:
             return measured
@@ -278,7 +288,7 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._greedy_day is not None
             and self._greedy_day["date"] == (today - timedelta(days=1)).isoformat()
         ):
-            return float(self._greedy_day["end_soc_kwh"])
+            return self._inside_envelope(float(self._greedy_day["end_soc_kwh"]))
         return None
 
     @property

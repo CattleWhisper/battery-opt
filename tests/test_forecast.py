@@ -312,3 +312,12 @@ def test_intraday_correction_tunables_override() -> None:
         max_ratio=2.0,
     )
     assert result[1:] == pytest.approx([2000.0] * (N - 1))  # clamped to max_ratio=2.0
+
+
+def test_merge_fills_the_gaps_of_the_preferred_day() -> None:
+    """Days archived without their first hour take it from the recorder."""
+    day = date(2026, 1, 15)
+    archived = DaySample(day=day, load_w=(None,) * 4 + (900.0,) * 92)
+    recorder = DaySample(day=day, load_w=(2000.0,) * 96)
+    merged = merge_day_samples([archived], [recorder])
+    assert merged == [DaySample(day=day, load_w=(2000.0,) * 4 + (900.0,) * 92)]

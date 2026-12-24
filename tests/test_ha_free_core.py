@@ -2,9 +2,11 @@
 Guard for ADR-0001: `core/` (and the backtest) never need homeassistant.
 
 Checked in a subprocess because this test session itself has HA
-loaded: the child imports every core module plus the driver and
+loaded: the child imports every module that must stay HA-free and
 asserts homeassistant never entered sys.modules — which also keeps
 the package __init__ light (its HA imports are deliberately lazy).
+`core/` and `backtest/` are discovered, so a new module is covered
+from its first commit.
 """
 
 import os
@@ -13,28 +15,49 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).parent.parent
+PACKAGE = "custom_components.battery_opt"
 
-_CHECK = (
-    "import sys; "
-    "import custom_components.battery_opt.core.calendar; "
-    "import custom_components.battery_opt.core.prices; "
-    "import custom_components.battery_opt.core.plan; "
-    "import custom_components.battery_opt.core.optimiser; "
-    "import custom_components.battery_opt.core.static_schedule; "
-    "import custom_components.battery_opt.core.forecast; "
-    "import custom_components.battery_opt.core.appliance; "
-    "import custom_components.battery_opt.driver; "
-    "import custom_components.battery_opt.executor; "
-    "import custom_components.battery_opt.fleet; "
-    "polluted = [n for n in sys.modules if n.startswith('homeassistant')]; "
-    "assert not polluted, f'homeassistant imported via: {polluted}'"
+# Outside core/ on purpose, and still runnable without HA.
+HA_FREE_SHELL = (
+    "charge_loop",
+    "const",
+    "driver",
+    "executor",
+    "fleet",
+    "house_load",
+    "power_limit",
+    "tariff_config",
 )
 
 
+def _modules(folder: str) -> list[str]:
+    return sorted(
+        path.stem
+        for path in (REPO_ROOT / folder).glob("*.py")
+        if path.stem != "__init__"
+    )
+
+
 def test_core_and_driver_import_without_homeassistant() -> None:
-    """Importing core modules and the driver must not pull in HA."""
+    """Importing core, the backtest and the control logic pulls in no HA."""
+    core = _modules("custom_components/battery_opt/core")
+    backtest = _modules("backtest")
+    assert "reporting" in core  # the discovery itself works
+    assert "run" in backtest
+    names = [
+        *(f"{PACKAGE}.core.{name}" for name in core),
+        *(f"{PACKAGE}.{name}" for name in HA_FREE_SHELL),
+        *(f"backtest.{name}" for name in backtest),
+    ]
+    check = (
+        "import importlib, sys\n"
+        f"for name in {names!r}:\n"
+        "    importlib.import_module(name)\n"
+        "    polluted = [n for n in sys.modules if n.startswith('homeassistant')]\n"
+        "    assert not polluted, f'{name} imported homeassistant'\n"
+    )
     result = subprocess.run(  # noqa: S603 - fixed argv, our own interpreter
-        [sys.executable, "-c", _CHECK],
+        [sys.executable, "-c", check],
         cwd=REPO_ROOT,
         env={**os.environ, "PYTHONPATH": str(REPO_ROOT)},
         capture_output=True,

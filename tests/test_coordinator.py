@@ -22,7 +22,10 @@ import voluptuous as vol
 from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.helpers import config_validation as cv
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_mock_service,
+)
 
 from custom_components.battery_opt.archive import ARCHIVE_SUBDIR
 from custom_components.battery_opt.const import (
@@ -34,6 +37,7 @@ from custom_components.battery_opt.const import (
 )
 
 if TYPE_CHECKING:
+    from freezegun.api import FrozenDateTimeFactory
     from homeassistant.core import HomeAssistant
 
 PARAMETERS = {
@@ -112,14 +116,13 @@ async def test_price_fetch_schedule_registers_four_triggers(
     # listeners) pass no `hour`, so filtering on hour is not None keeps
     # only the hour-anchored registrations (price fetch + day close).
     registered = {
-        (kwargs.get("hour"), kwargs.get("minute")): args[1]
+        (kwargs["hour"], kwargs["minute"], kwargs["second"]): args[1]
         for args, kwargs in mock_track.call_args_list
         if kwargs.get("hour") is not None
     }
-    assert set(_PRICE_FETCH_TIMES) <= set(registered)
-    assert (0, 5) in registered  # day-close (Task 11, decision 5)
-    assert (0, 0) in registered  # post-midnight refresh (price gap fix)
-    assert (2, 0) in registered  # seasonal-switch notification (spec §9)
+    fetch_times = {(hour, minute, 0) for hour, minute in _PRICE_FETCH_TIMES}
+    # The 30 s let the date change settle before the day's prices load.
+    fetch_times.add((0, 0, 30))
 
     coordinator = entry.runtime_data.coordinator
     calls: list[None] = []
@@ -128,15 +131,27 @@ async def test_price_fetch_schedule_registers_four_triggers(
         calls.append(None)
 
     coordinator.async_request_refresh = AsyncMock(side_effect=_counting_refresh)
-    price_fetch_actions = [
-        action for time, action in registered.items() if time in _PRICE_FETCH_TIMES
-    ]
+    price_fetch_actions = [registered[time] for time in sorted(fetch_times)]
     for action in price_fetch_actions:
         await action(dt_util.utcnow())
-    assert len(calls) == len(_PRICE_FETCH_TIMES)
+    assert len(calls) == len(fetch_times) == 5
+
+    # 00:05 closes the day (Task 11, decision 5).
+    coordinator.async_day_close = AsyncMock()
+    await registered[0, 5, 0](dt_util.utcnow())
+    coordinator.async_day_close.assert_awaited_once()
+
+    # 02:00 announces a season switch, on that day only (spec §9).
+    notes = async_mock_service(hass, "persistent_notification", "create")
+    for day in ("2026-03-28", "2026-03-29"):
+        await registered[2, 0, 0](dt_util.parse_datetime(f"{day}T20:00:00+00:00"))
+    assert len(notes) == 1
+    assert "summer" in notes[0].data["message"]
 
 
-async def test_no_prices_falls_back_to_static_plan(hass: HomeAssistant) -> None:
+async def test_no_prices_falls_back_to_static_plan(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
     """
     Decision 6: no OMIE service at all -> healthy off, static plan published.
 
@@ -144,6 +159,8 @@ async def test_no_prices_falls_back_to_static_plan(hass: HomeAssistant) -> None:
     test_config_flow.py but asserts the plan-sensor fallback contract
     specifically (Task 10's verification criterion).
     """
+    await hass.config.async_set_time_zone("Europe/Lisbon")
+    freezer.move_to("2026-01-14T10:00:00+00:00")  # winter ponta
     entry = MockConfigEntry(domain=DOMAIN, data=dict(PARAMETERS))
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -160,7 +177,7 @@ async def test_no_prices_falls_back_to_static_plan(hass: HomeAssistant) -> None:
     assert hass.states.get("binary_sensor.battery_opt_healthy").state == "off"
     plan_state = hass.states.get("sensor.battery_opt_plan")
     assert plan_state.attributes["fallback"] == "static"
-    assert plan_state.state in ("charge", "discharge", "hold")
+    assert plan_state.state == "discharge"
 
 
 async def test_successful_refresh_archives_the_day(hass: HomeAssistant) -> None:

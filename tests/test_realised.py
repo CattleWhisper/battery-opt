@@ -15,7 +15,10 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from pytest_homeassistant_custom_component.common import async_mock_service
+from pytest_homeassistant_custom_component.common import (
+    async_fire_time_changed,
+    async_mock_service,
+)
 
 from custom_components.battery_opt.core.plan import BatteryParams
 from custom_components.battery_opt.realised import MAX_SAMPLE_GAP_S, RealisedTracker
@@ -87,9 +90,9 @@ async def test_charge_and_discharge_net_out(
     await tracker.async_start()
 
     freezer.tick(timedelta(minutes=15))
+    stub.price = 0.30  # a new quarter: the closed slice keeps 0.10
     _set_power(hass, 1000.0)  # closes the 0.5 kWh charge slice at 0.10
     await hass.async_block_till_done()
-    stub.price = 0.30
     freezer.tick(timedelta(minutes=15))
     _set_power(hass, 0.0)  # closes the 0.25 kWh discharge slice at 0.30
     await hass.async_block_till_done()
@@ -178,3 +181,124 @@ async def test_restore_from_store_after_restart(
     assert second.state.day == first.state.day
     assert second.state.discharged_kwh == pytest.approx(1.0)
     second.async_stop()
+
+
+async def _run_to(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, minutes: int
+) -> None:
+    """Advance minute by minute, firing the timers."""
+    for _ in range(minutes):
+        freezer.tick(timedelta(minutes=1))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done()
+
+
+async def test_constant_power_is_booked_without_new_events(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A sensor that reports only changes is silent, not gone."""
+    freezer.move_to("2026-08-08T10:00:00+00:00")
+    _set_power(hass, 1000.0)
+    tracker = RealisedTracker(_StubCoordinator(hass), "flat", [ENTITY_ID])
+    await tracker.async_start()
+    await _run_to(hass, freezer, 60)
+    assert tracker.state.discharged_kwh == pytest.approx(1.0)
+    tracker.async_stop()
+
+
+async def test_an_unavailable_sensor_books_nothing(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The timer must not keep a lost sensor's last value alive."""
+    freezer.move_to("2026-08-08T10:00:00+00:00")
+    _set_power(hass, 1000.0)
+    tracker = RealisedTracker(_StubCoordinator(hass), "gone", [ENTITY_ID])
+    await tracker.async_start()
+    _set_power(hass, "unavailable")
+    await hass.async_block_till_done()
+    await _run_to(hass, freezer, 60)
+    assert tracker.state.discharged_kwh == pytest.approx(0.0)
+    tracker.async_stop()
+
+
+async def test_a_price_change_applies_from_its_own_quarter(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Energy before 10:15 is worth the old price, after it the new one."""
+    freezer.move_to("2026-08-08T10:00:00+00:00")
+    _set_power(hass, 1000.0)
+    stub = _StubCoordinator(hass)
+    stub.price = 0.10
+    tracker = RealisedTracker(stub, "price", [ENTITY_ID])
+    await tracker.async_start()
+    await _run_to(hass, freezer, 14)
+    stub.price = 0.30  # what the coordinator answers from 10:15 on
+    await _run_to(hass, freezer, 16)
+    assert tracker.state.discharge_value_eur == pytest.approx(0.25 * (0.10 + 0.30))
+    tracker.async_stop()
+
+
+async def test_a_kw_sensor_is_booked_in_kwh(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """2 kW for 15 minutes is half a kWh."""
+    freezer.move_to("2026-08-08T10:00:00+00:00")
+    unit = {"unit_of_measurement": "kW"}
+    hass.states.async_set(ENTITY_ID, "2", unit)
+    tracker = RealisedTracker(_StubCoordinator(hass), "kw", [ENTITY_ID])
+    await tracker.async_start()
+    freezer.tick(timedelta(minutes=15))
+    hass.states.async_set(ENTITY_ID, "0", unit)
+    await hass.async_block_till_done()
+    assert tracker.state.discharged_kwh == pytest.approx(0.5)
+    tracker.async_stop()
+
+
+async def test_a_restart_the_next_day_closes_the_stored_day(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """HA was off at midnight: yesterday still reaches the month."""
+    freezer.move_to("2026-08-08T18:00:00+00:00")
+    _set_power(hass, 4000.0)
+    first = RealisedTracker(_StubCoordinator(hass), "closed", [ENTITY_ID])
+    await first.async_start()
+    freezer.tick(timedelta(minutes=15))
+    _set_power(hass, 0.0)
+    await hass.async_block_till_done()
+    first.async_stop()
+
+    freezer.move_to("2026-08-09T18:00:00+00:00")
+    second = RealisedTracker(_StubCoordinator(hass), "closed", [ENTITY_ID])
+    await second.async_start()
+    second.async_stop()
+    assert second.state.discharged_kwh == 0.0
+    assert second.ledger.realised_daily == {"2026-08-08": pytest.approx(0.28)}
+
+
+async def test_a_partial_fleet_books_nothing(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """One unit without a reading makes the sum meaningless."""
+    freezer.move_to("2026-08-08T10:00:00+00:00")
+    other = "sensor.second_battery_power"
+    _set_power(hass, 1000.0)
+    hass.states.async_set(other, "unavailable")
+    tracker = RealisedTracker(_StubCoordinator(hass), "fleet", [ENTITY_ID, other])
+    await tracker.async_start()
+    freezer.tick(timedelta(minutes=10))
+    _set_power(hass, 900.0)
+    await hass.async_block_till_done()
+    assert tracker.state.discharged_kwh == 0.0
+    hass.states.async_set(other, "1100")
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(minutes=6))
+    _set_power(hass, 0.0)
+    await hass.async_block_till_done()
+    assert tracker.state.discharged_kwh == pytest.approx(0.2)
+    tracker.async_stop()

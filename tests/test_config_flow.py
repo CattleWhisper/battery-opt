@@ -414,6 +414,87 @@ async def test_meter_sensors_are_optional_and_editable_later(
     assert merged[CONF_GRID_ENERGY_SENSOR] == "sensor.grid_import_energy"
 
 
+async def test_a_cleared_optional_sensor_stays_cleared(hass: HomeAssistant) -> None:
+    """Removing a sensor chosen at setup must not bring it back."""
+    _register_core_omie_service(hass)
+    await _set_lisbon(hass)
+    chosen = {
+        CONF_LOAD_SENSOR: "sensor.house_power",
+        CONF_GRID_ENERGY_SENSOR: "sensor.grid_import_energy",
+        "grid_power_sensor": "sensor.grid_power",
+    }
+    entry = MockConfigEntry(domain=DOMAIN, version=3, data={**PARAMETERS, **chosen})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {**PARAMETERS, CONF_LOAD_SENSOR: "sensor.other"}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    merged = {**entry.data, **entry.options}
+    assert merged[CONF_LOAD_SENSOR] == "sensor.other"
+    assert not merged.get(CONF_GRID_ENERGY_SENSOR)
+    assert not merged.get("grid_power_sensor")
+    assert hass.states.get("sensor.battery_opt_cost_today").state == "unavailable"
+
+    # The form opens with those fields empty, and choosing one works.
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    suggested = {
+        str(key): (key.description or {}).get("suggested_value")
+        for key in result["data_schema"].schema
+    }
+    assert suggested[CONF_GRID_ENERGY_SENSOR] is None
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {**PARAMETERS, CONF_GRID_ENERGY_SENSOR: "sensor.new_meter"},
+    )
+    await hass.async_block_till_done()
+    merged = {**entry.data, **entry.options}
+    assert merged[CONF_GRID_ENERGY_SENSOR] == "sensor.new_meter"
+
+
+async def test_deleting_the_migrated_battery_stops_actuation(
+    hass: HomeAssistant,
+) -> None:
+    """The v1 keys left on the parent are not a second battery."""
+    _register_core_omie_service(hass)
+    await _set_lisbon(hass)
+    entry = MockConfigEntry(domain=DOMAIN, version=1, data=VALID_INPUT)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.executor is not None
+    subentry_id = next(iter(entry.subentries))
+    hass.config_entries.async_remove_subentry(entry, subentry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.executor is None
+
+
+@pytest.mark.parametrize("capacity", [5.12, 7.77, 10.24])
+async def test_a_floor_with_many_decimals_keeps_the_dynamic_plan(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, capacity: float
+) -> None:
+    """27% of 5.12 kWh is 1.3824: a seed stored as 1.382 is below it."""
+    freezer.move_to("2026-01-15T13:00:00+00:00")
+    _register_core_omie_service(hass, days_available=5)
+    await _set_lisbon(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN, version=3, data={**PARAMETERS, CONF_CAPACITY_KWH: capacity}
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = entry.runtime_data.coordinator
+    for day in ("2026-01-15", "2026-01-16", "2026-01-17"):
+        freezer.move_to(f"{day}T13:00:00+00:00")
+        for _ in range(2):
+            await coordinator.async_refresh()
+            assert coordinator.data["fallback"] is None
+
+
 async def test_planning_only_computes_plan_from_core_omie(
     hass: HomeAssistant,
     freezer: FrozenDateTimeFactory,

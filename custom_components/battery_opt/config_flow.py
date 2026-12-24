@@ -75,6 +75,8 @@ from .const import (
 from .tariff_config import CYCLES, OPTIONS, PRICINGS, tariff_axes
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from homeassistant.config_entries import ConfigEntry
 
 
@@ -204,6 +206,27 @@ def _entity_schema(current: dict[str, Any]) -> dict[vol.Marker, Any]:
             CONF_GRID_POWER_SENSOR, description=suggested(CONF_GRID_POWER_SENSOR)
         ): _entity("sensor"),
     }
+
+
+_OPTIONAL_SENSORS = (CONF_LOAD_SENSOR, CONF_GRID_ENERGY_SENSOR, CONF_GRID_POWER_SENSOR)
+
+
+def _with_cleared_sensors(
+    data: Mapping[str, Any], user_input: dict[str, Any]
+) -> dict[str, Any]:
+    """
+    Record the optional sensors the owner cleared.
+
+    A cleared field is simply absent from the form's answer, and the
+    options overlay the setup data: without an explicit None the sensor
+    chosen at setup would come back.
+    """
+    cleared = {
+        key: None
+        for key in _OPTIONAL_SENSORS
+        if data.get(key) and key not in user_input
+    }
+    return {**user_input, **cleared}
 
 
 def _battery_schema(current: dict[str, Any]) -> vol.Schema:
@@ -431,6 +454,7 @@ class BatteryOptOptionsFlow(OptionsFlow):
         current = {**self.config_entry.data, **self.config_entry.options}
         errors: dict[str, str] = {}
         if user_input is not None:
+            user_input = _with_cleared_sensors(self.config_entry.data, user_input)
             # Validate the POST-SAVE effective config: saving REPLACES
             # the options with user_input, so the effective config is
             # data + user_input — not data + old options + user_input.

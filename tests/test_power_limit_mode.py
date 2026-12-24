@@ -124,13 +124,31 @@ async def test_the_meter_drives_support_and_charging(
     assert _values(numbers, "number.marstek_set_charge_power")[-1] == 2000.0
     assert selects[-1].data["option"] == "charge"
 
-    # Meter first, battery still reported idle: its own 2 kW is not house.
+    # The battery's own 2 kW is not house load.
     hass.states.async_set("sensor.marstek_power", "-2000")
     hass.states.async_set("sensor.grid_power", "6300")
     await hass.async_block_till_done()
     assert _values(numbers, CAP) == [1500.0]
     assert selects[-1].data["option"] == "anti_feed"
     assert entry.runtime_data.executor.last_action == "discharge"
+
+
+async def test_a_discharging_battery_counts_as_house_load(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """HA sign: +1000 W gives power, so 3.3 kW metered is a 4.3 kW house."""
+    freezer.move_to(WINTER_THURSDAY)
+    entry = await _setup(hass)
+    _enabled_at_3_kw(entry)
+    numbers = async_mock_service(hass, "number", "set_value")
+    async_mock_service(hass, "select", "select_option")
+    async_mock_service(hass, "switch", "turn_on")
+    async_mock_service(hass, "switch", "turn_off")
+    hass.states.async_set("sensor.marstek_power", "1000")
+    hass.states.async_set("sensor.grid_power", "3300")
+    await hass.async_block_till_done()
+    assert _values(numbers, CAP) == [1500.0]
+    assert entry.runtime_data.power_limiter.house_load_w == 4300.0
 
 
 async def test_a_battery_sensor_silent_at_zero_keeps_the_mode_working(
@@ -292,6 +310,7 @@ async def test_a_battery_that_rejects_orders_turns_healthy_off(
     await hass.async_block_till_done()
     assert executor.healthy is False
     assert len(notes) == 1
+    assert "modbus write failed" in notes[0].data["message"]
 
 
 async def test_the_charge_loop_obeys_the_executor_switch(

@@ -19,6 +19,7 @@ import pytest
 from custom_components.battery_opt.cost import FIXED_EUR_PER_DAY, CostTracker
 
 if TYPE_CHECKING:
+    from freezegun.api import FrozenDateTimeFactory
     from homeassistant.core import HomeAssistant
 
 ENTITY_ID = "sensor.grid_import_energy"
@@ -124,4 +125,45 @@ async def test_on_change_fires_on_each_priced_delta(hass: HomeAssistant) -> None
     _set_energy(hass, 101.0)
     await hass.async_block_till_done()
     assert calls == 1
+    tracker.async_stop()
+
+
+async def test_the_first_delta_after_midnight_counts(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Energy metered across midnight: the new day gets its own share."""
+    await hass.config.async_set_time_zone("Europe/Lisbon")
+    freezer.move_to("2026-01-15T23:59:00+00:00")
+    hass.states.async_set(ENTITY_ID, "10", {"unit_of_measurement": "kWh"})
+    tracker = CostTracker(hass, "midnight", ENTITY_ID, lambda: 0.20)
+    await tracker.async_start()
+    freezer.move_to("2026-01-16T00:03:00+00:00")
+    hass.states.async_set(ENTITY_ID, "10.4", {"unit_of_measurement": "kWh"})
+    await hass.async_block_till_done()
+    assert tracker.state.day == "2026-01-16"
+    # 3 of the 4 minutes belong to the new day.
+    assert tracker.state.energy_today_kwh == pytest.approx(0.3)
+    assert tracker.state.variable_eur == pytest.approx(0.06)
+    freezer.tick(60)
+    hass.states.async_set(ENTITY_ID, "10.5", {"unit_of_measurement": "kWh"})
+    await hass.async_block_till_done()
+    assert tracker.state.energy_today_kwh == pytest.approx(0.4)
+    tracker.async_stop()
+
+
+async def test_an_overnight_outage_is_not_booked_on_the_new_day(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Ten hours of yesterday's energy are not today's cost."""
+    await hass.config.async_set_time_zone("Europe/Lisbon")
+    freezer.move_to("2026-01-15T14:00:00+00:00")
+    hass.states.async_set(ENTITY_ID, "10", {"unit_of_measurement": "kWh"})
+    tracker = CostTracker(hass, "outage", ENTITY_ID, lambda: 0.20)
+    await tracker.async_start()
+    hass.states.async_set(ENTITY_ID, "unavailable")
+    await hass.async_block_till_done()
+    freezer.move_to("2026-01-16T01:00:00+00:00")
+    hass.states.async_set(ENTITY_ID, "21", {"unit_of_measurement": "kWh"})
+    await hass.async_block_till_done()
+    assert tracker.state.energy_today_kwh == pytest.approx(1.0)
     tracker.async_stop()

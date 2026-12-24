@@ -141,7 +141,7 @@ def merge_day_samples(
     fallback: Sequence[DaySample],
 ) -> list[DaySample]:
     """
-    Merge two DaySample sources, `primary` winning per date.
+    Merge two DaySample sources, `primary` winning per slot.
 
     Owner 2026-08-27 (forecast-accuracy hardening, Stage 2): lets a
     caller prefer one source of history over another on any date BOTH
@@ -154,7 +154,15 @@ def merge_day_samples(
     re-sorts and re-filters by same weekday internally.
     """
     by_day = {sample.day: sample for sample in fallback}
-    by_day.update({sample.day: sample for sample in primary})
+    for sample in primary:
+        other = by_day.get(sample.day)
+        if other is not None and len(other.load_w) == len(sample.load_w):
+            # A slot the preferred day never saw is not worth losing.
+            slots = zip(sample.load_w, other.load_w, strict=True)
+            load_w = tuple(b if a is None else a for a, b in slots)
+            by_day[sample.day] = DaySample(day=sample.day, load_w=load_w)
+        else:
+            by_day[sample.day] = sample
     return list(by_day.values())
 
 

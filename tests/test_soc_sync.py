@@ -21,6 +21,7 @@ from custom_components.battery_opt.soc_sync import (
 )
 
 if TYPE_CHECKING:
+    from freezegun.api import FrozenDateTimeFactory
     from homeassistant.core import HomeAssistant
 
 TZ = ZoneInfo("Europe/Lisbon")
@@ -67,7 +68,7 @@ async def test_a_stale_reading_is_refused(hass: HomeAssistant) -> None:
 
 
 async def test_an_unchanged_but_reported_value_stays_valid(
-    hass: HomeAssistant,
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
 ) -> None:
     """
     A battery resting at a flat SoC overnight is NOT stale.
@@ -77,9 +78,10 @@ async def test_an_unchanged_but_reported_value_stays_valid(
     keeps reporting it.
     """
     hass.states.async_set(SOC, "100")
-    first = _now(hass)
+    freezer.tick(timedelta(minutes=MAX_AGE * 4))
     hass.states.async_set(SOC, "100")  # same value, reported again
-    assert _now(hass) >= first
+    state = hass.states.get(SOC)
+    assert state.last_reported - state.last_changed > timedelta(minutes=MAX_AGE)
     assert measured_soc_kwh(hass, [(SOC, 5.0)], _now(hass), MAX_AGE) == pytest.approx(
         5.0
     )

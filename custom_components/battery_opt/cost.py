@@ -38,15 +38,16 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .core.prices import K3, TAR_POTENCIA_2026
+from .readings import energy_kwh
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from datetime import datetime
 
     from homeassistant.core import Event, EventStateChangedData, HomeAssistant
 
 FIXED_EUR_PER_DAY = K3 + TAR_POTENCIA_2026
 _STORE_VERSION = 1
-_BAD_STATES = frozenset({"unavailable", "unknown", "none", ""})
 
 
 @dataclass
@@ -101,15 +102,6 @@ class CostToday:
         )
 
 
-def _state_value(raw: str) -> float | None:
-    if raw.lower() in _BAD_STATES:
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        return None
-
-
 class CostTracker:
     """
     Wires `CostToday` to a grid-import energy sensor's state changes.
@@ -146,6 +138,7 @@ class CostTracker:
         )
         self.state = self._new_day(dt_util.now().date().isoformat())
         self._last_energy_kwh: float | None = None
+        self._last_read_at: datetime | None = None
         self._unsub_state: Callable[[], None] | None = None
         self._unsub_midnight: Callable[[], None] | None = None
 
@@ -163,7 +156,8 @@ class CostTracker:
         self.state.fixed_eur = self._fixed_eur_per_day
         current = self.hass.states.get(self.entity_id)
         if current is not None:
-            self._last_energy_kwh = _state_value(current.state)
+            self._last_energy_kwh = energy_kwh(current)
+            self._last_read_at = dt_util.utcnow()
         self._unsub_state = async_track_state_change_event(
             self.hass, [self.entity_id], self._handle_state_change
         )
@@ -187,7 +181,19 @@ class CostTracker:
         today = dt_util.now().date().isoformat()
         if self.state.day != today:
             self.state = self._new_day(today)
-            self._last_energy_kwh = None  # a stale cross-day delta is not consumption
+
+    def _todays_share(self, now: datetime) -> float:
+        """
+        Part of the time since the last reading that belongs to today.
+
+        A delta metered across midnight is split by time: dropping it
+        loses the day's first energy, and booking all of it would put
+        an outage's whole evening on the new day.
+        """
+        midnight = dt_util.start_of_local_day(dt_util.as_local(now))
+        if self._last_read_at is None or self._last_read_at >= midnight:
+            return 1.0
+        return (now - midnight) / (now - self._last_read_at)
 
     @callback
     def _handle_midnight(self, _now: Any) -> None:
@@ -201,15 +207,22 @@ class CostTracker:
         new_state = event.data["new_state"]
         if new_state is None:
             return
-        new_energy = _state_value(new_state.state)
+        old_state = event.data["old_state"]
+        if energy_kwh(old_state) is not None and self._last_read_at is not None:
+            # Unchanged values are readings too, and fire no event.
+            self._last_read_at = max(self._last_read_at, old_state.last_reported)
+        new_energy = energy_kwh(new_state)
         if new_energy is None:
             return
+        now = dt_util.utcnow()
         if self._last_energy_kwh is not None:
             delta = max(0.0, new_energy - self._last_energy_kwh)
             if delta > 0:
+                delta *= self._todays_share(now)
                 self.state.add_delta(delta, self._get_price_eur_kwh())
                 self.hass.async_create_task(
                     self._store.async_save(self.state.as_dict())
                 )
                 self._on_change()
         self._last_energy_kwh = new_energy
+        self._last_read_at = now

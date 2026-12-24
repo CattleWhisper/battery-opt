@@ -156,6 +156,12 @@ def test_bi_horaria_vazio_is_exactly_the_tri_horaria_vazio(
         assert bi.energy_by_period[bi.period_of(quarter)] == expected
 
 
+def test_bi_horaria_tar_matches_the_published_values() -> None:
+    """docs/tariff-reference.md §1, in EUR/kWh."""
+    assert TAR_BI_FORA_DE_VAZIO_2026 == 0.0835
+    assert TAR_BI_VAZIO_2026 == 0.0158
+
+
 def test_bi_horaria_prices_ponta_and_cheias_alike() -> None:
     """Fora de vazio carries one TAR, so ponta and cheias cost the same."""
     bi = dynamic("bi", "semanal", FIXED)

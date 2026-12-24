@@ -68,33 +68,47 @@ def test_import_exceeds_consumption_by_the_round_trip_loss() -> None:
     assert result.grid_kwh > result.consumption_kwh
 
 
-def test_the_pack_never_exceeds_capacity_or_goes_negative() -> None:
-    """State of charge stays inside [0, capacity] all day."""
-    spec = BatterySpec(capacity_kwh=5.0)
+@pytest.mark.parametrize("capacity_kwh", [1.0, 5.0, 10.0])
+def test_the_pack_never_exceeds_capacity_or_goes_negative(
+    capacity_kwh: float,
+) -> None:
+    """
+    An empty pack buys what fills it, grossed up for losses, no more.
+
+    The dear half of the day needs 12 kWh, more than any of these hold.
+    """
+    spec = BatterySpec(capacity_kwh=capacity_kwh)
     soc = 0.0
     for _ in range(3):  # several chained days, so it reaches steady state
         result = simulate_day(DAY, _flat_load(24.0), _prices(48), spec, soc)
+        stored = result.charged_kwh * spec.eta_roundtrip**0.5
+        assert soc + stored == pytest.approx(capacity_kwh)
         soc = result.soc_end_kwh
         assert -1e-9 <= soc <= spec.capacity_kwh + 1e-9
 
 
-def test_the_contracted_power_ceiling_holds_in_every_quarter() -> None:
+@pytest.mark.parametrize("cheap", [1, 2, 5])
+def test_the_contracted_power_ceiling_holds_in_every_quarter(cheap: int) -> None:
     """
     Load plus charging never exceeds --p-usable.
 
     This is the invariant that stops the simulation from "solving" a
-    big pack by drawing power the supply cannot deliver.
+    big pack by drawing power the supply cannot deliver. With only the
+    cheap quarters to charge in and a pack too big to fill, each one
+    is used up to the ceiling: 1 kW of house under 2 kW leaves 1 kW.
     """
     spec = BatterySpec(capacity_kwh=50.0, p_usable_w=2000.0)
     load = _flat_load(24.0)  # 1 kW flat
-    charge_quarters = select_charge_quarters(load, _prices(96), spec)
-    for quarter in charge_quarters:
-        load_w = load[quarter] / QUARTER_HOURS * 1000.0
-        assert load_w <= spec.p_usable_w
-    # 1 kW load under a 2 kW ceiling leaves 1 kW of charging room.
-    result = simulate_day(DAY, load, _prices(96), spec)
-    max_quarter_import = spec.p_usable_w * QUARTER_HOURS / 1000.0
-    assert result.charged_kwh <= max_quarter_import * len(charge_quarters) + 1e-9
+    assert select_charge_quarters(load, _prices(cheap), spec) == set(range(cheap))
+    result = simulate_day(DAY, load, _prices(cheap), spec)
+    assert result.charged_kwh == pytest.approx(cheap * 1.0 * QUARTER_HOURS)
+
+
+def test_a_quarter_above_the_ceiling_charges_nothing() -> None:
+    """House load alone over --p-usable leaves no room at all."""
+    spec = BatterySpec(capacity_kwh=50.0, p_usable_w=900.0)
+    result = simulate_day(DAY, _flat_load(24.0), _prices(4), spec)
+    assert result.charged_kwh == 0.0
 
 
 def test_charging_happens_in_the_cheapest_quarters() -> None:
