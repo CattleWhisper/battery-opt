@@ -1,6 +1,6 @@
 # ADR-0011: UPS mode — charge on the cheapest energy, never discharge
 
-**Status:** Accepted (owner, 2026-09-13); amended by ADR-0012 · **Date:** 2026-09
+**Status:** Accepted (owner, 2026-09-13); amended by ADR-0012 and ADR-0013 (the power limit may discharge) · **Date:** 2026-09
 **Relates to:** ADR-0006 (the three states it uses), ADR-0007 (armed
 charge windows), ADR-0010 (the seed that keeps it honest)
 

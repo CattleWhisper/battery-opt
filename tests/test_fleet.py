@@ -22,7 +22,11 @@ from custom_components.battery_opt.driver import (
     FleetDriver,
     allocate_charge_w,
 )
-from custom_components.battery_opt.fleet import battery_units, fleet_power_sensors
+from custom_components.battery_opt.fleet import (
+    battery_units,
+    fleet_power_sensors,
+    limit_ready,
+)
 
 UNIT_MAX_W = 2500.0
 
@@ -94,6 +98,10 @@ class _FailingDriver(BatteryDriver):
 
     async def set_charge_power(self, watts: float) -> None:
         self.calls.append(f"set_charge_power:{watts}")
+        raise self.error
+
+    async def set_discharge_limit(self, watts: float) -> None:
+        self.calls.append(f"set_discharge_limit:{watts}")
         raise self.error
 
     async def write_soc_cutoffs(self, _floor_pct: float, _ceiling_pct: float) -> bool:
@@ -239,3 +247,30 @@ def test_fleet_power_sensors_all_or_nothing() -> None:
     # ahead of the battery).
     orphan = _FakeEntry(options={"battery_power_sensor": "sensor.house_batt"})
     assert fleet_power_sensors(orphan) == ["sensor.house_batt"]
+
+
+async def test_fleet_cap_never_adds_up_to_less_than_asked() -> None:
+    """Flooring each share must not leave support short (ADR-0013)."""
+    first, second = FakeDriver(), FakeDriver()
+    fleet = FleetDriver([first, second], [5.0, 7.0], unit_max_w=UNIT_MAX_W)
+    for total_w in (50.0, 1300.0, 2450.0, 5000.0):
+        await fleet.set_discharge_limit(total_w)
+        assert first.calls[-1][1] + second.calls[-1][1] >= total_w
+
+    single = FakeDriver()
+    await FleetDriver([single], [5.0], unit_max_w=UNIT_MAX_W).set_discharge_limit(1300)
+    assert single.calls == [("set_discharge_limit", 1300.0)]
+
+
+def test_limit_ready_needs_every_unit_complete() -> None:
+    """One battery without a cap would serve the whole house."""
+    full = {
+        **BATTERY_KEYS,
+        "battery_power_sensor": "sensor.m1_power",
+        "max_discharge_power_number": "number.m1_max_discharge_power",
+    }
+    assert limit_ready(battery_units(_FakeEntry(data=full))) is True
+    for missing in ("battery_power_sensor", "max_discharge_power_number"):
+        partial = {k: v for k, v in full.items() if k != missing}
+        assert limit_ready(battery_units(_FakeEntry(data=partial))) is False
+    assert limit_ready([]) is False

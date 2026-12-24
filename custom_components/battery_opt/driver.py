@@ -98,6 +98,7 @@ class MarstekEntities:
     charge_to_soc_number: str | None = None
     charge_cutoff_number: str | None = None
     discharge_cutoff_number: str | None = None
+    max_discharge_power_number: str | None = None
 
 
 class BatteryDriver(ABC):
@@ -116,6 +117,10 @@ class BatteryDriver(ABC):
     @abstractmethod
     async def set_charge_power(self, watts: float) -> None:
         """Update the charge setpoint without leaving CHARGE."""
+
+    @abstractmethod
+    async def set_discharge_limit(self, watts: float) -> None:
+        """Cap what anti-feed may deliver (ADR-0013); never a setpoint."""
 
     @abstractmethod
     async def write_soc_cutoffs(self, floor_pct: float, ceiling_pct: float) -> bool:
@@ -143,6 +148,7 @@ class MarstekDriver(BatteryDriver):
         # None = unknown (startup, or a transition failed midway):
         # the next set_state replays the full sequence.
         self._state: BatteryState | None = None
+        self._discharge_limit_w: float | None = None
 
     def _record_failure(self, cause: BaseException) -> DriverError:
         self._failures += 1
@@ -234,6 +240,31 @@ class MarstekDriver(BatteryDriver):
             "set_value",
             {"entity_id": self._entities.charge_power_number, "value": watts},
         )
+
+    async def set_discharge_limit(self, watts: float) -> None:
+        """
+        Cap anti-feed's output; a no-op without the entity.
+
+        Never rewrites an equal value: the register may be
+        EEPROM-backed like its neighbours (ADR-0013).
+        """
+        entity_id = self._entities.max_discharge_power_number
+        if entity_id is None or watts == self._discharge_limit_w:
+            return
+        if self._discharge_limit_w is None:
+            # First use since startup: the register may already hold it.
+            current = self._hass.states.get(entity_id)
+            try:
+                if current is not None and float(current.state) == watts:
+                    self._discharge_limit_w = watts
+                    return
+            except ValueError:
+                pass
+        self._discharge_limit_w = None
+        await self._call(
+            "number", "set_value", {"entity_id": entity_id, "value": watts}
+        )
+        self._discharge_limit_w = watts
 
     async def write_soc_cutoffs(self, floor_pct: float, ceiling_pct: float) -> bool:
         """
@@ -409,6 +440,26 @@ class FleetDriver(BatteryDriver):
                 errors.append(err)
         self._raise_worst(errors)
 
+    async def set_discharge_limit(self, watts: float) -> None:
+        """
+        Split the fleet's cap; the shares never add up to less than it.
+
+        `allocate_charge_w` floors each share, which is right for a
+        charge ceiling and wrong for support, so the total is raised by
+        the most that flooring can lose.
+        """
+        slack_w = 50.0 * (len(self._units) - 1)
+        shares = allocate_charge_w(
+            watts + slack_w, self._caps_kwh, unit_max_w=self._unit_max_w
+        )
+        errors: list[DriverError] = []
+        for unit, share in zip(self._units, shares, strict=True):
+            try:
+                await unit.set_discharge_limit(share)
+            except DriverError as err:
+                errors.append(err)
+        self._raise_worst(errors)
+
     async def write_soc_cutoffs(self, floor_pct: float, ceiling_pct: float) -> bool:
         """Write the cutoffs on every unit; True only if all confirmed."""
         results = [
@@ -436,6 +487,10 @@ class FakeDriver(BatteryDriver):
     async def set_charge_power(self, watts: float) -> None:
         """Record the charge setpoint."""
         self.calls.append(("set_charge_power", watts))
+
+    async def set_discharge_limit(self, watts: float) -> None:
+        """Record the anti-feed cap."""
+        self.calls.append(("set_discharge_limit", watts))
 
     async def write_soc_cutoffs(self, floor_pct: float, ceiling_pct: float) -> bool:
         """Record the cutoff write and report success."""

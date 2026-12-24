@@ -28,6 +28,10 @@ CONF_WORK_MODE_SELECT = "work_mode_select"
 CONF_CHARGE_TO_SOC_NUMBER = "charge_to_soc_number"
 CONF_CHARGE_CUTOFF_NUMBER = "charge_cutoff_number"
 CONF_DISCHARGE_CUTOFF_NUMBER = "discharge_cutoff_number"
+# ADR-0013: the battery's max_discharge_power number. It caps anti-feed
+# so the battery covers only the load above the power limit. Optional;
+# the power-limit mode exists only when every battery has one.
+CONF_MAX_DISCHARGE_POWER_NUMBER = "max_discharge_power_number"
 CONF_PRICE_SENSOR = "price_sensor"  # legacy: pre-core-OMIE entries carry it in data
 # legacy: pre-ADR-0006 entries carry it; discharge is a mode switch now
 CONF_DISCHARGE_POWER_NUMBER = "discharge_power_number"
@@ -60,6 +64,10 @@ DEFAULT_DRY_RUN = True
 # keeps the measured 2000 W configuration (core BatteryParams default).
 DEVICE_MAX_CHARGE_W = 2500.0
 DEVICE_MAX_DISCHARGE_W = 2500.0
+
+# ADR-0013: starting value of the power limit — the 4.6 kVA contract
+# minus the standing 200 W margin. The owner's number is then exact.
+DEFAULT_POWER_LIMIT_W = 4400.0
 
 # ADR-0009 / Task 16: each battery is a config subentry of this type;
 # the four required control entities define a complete unit. With no

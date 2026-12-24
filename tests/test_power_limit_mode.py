@@ -1,0 +1,168 @@
+"""
+Power-limit mode end to end (ADR-0013): entities, meter events, writes.
+
+`test_power_limit.py` proves the decisions; this proves a meter reading
+reaches the battery's entities, and that the mode is offered only when
+its sensors and the anti-feed cap are configured.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import pytest
+from homeassistant.config_entries import ConfigSubentryData
+from homeassistant.core import State
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_mock_service,
+    mock_restore_cache,
+)
+
+from custom_components.battery_opt.const import DOMAIN
+
+if TYPE_CHECKING:
+    from freezegun.api import FrozenDateTimeFactory
+    from homeassistant.core import HomeAssistant, ServiceCall
+
+SWITCH = "switch.battery_opt_power_limit_mode"
+LIMIT = "number.battery_opt_power_limit"
+SUPPORT = "sensor.battery_opt_power_limit_support"
+CAP = "number.marstek_max_discharge_power"
+# Lisbon == UTC in January.
+WINTER_THURSDAY = "2026-01-15T08:00:00+00:00"
+
+DATA = {
+    "capacity_kwh": 5.0,
+    "reserve_floor_pct": 27.0,
+    "wear_cost_eur_kwh": 0.020,
+    "plan_wear_eur_kwh": 0.0467,
+    # Fixa needs no OMIE stub; simples forces UPS mode, so the plan can
+    # never discharge and any discharge below is the limiter's.
+    "tariff_pricing": "fixa",
+    "tariff_option": "simples",
+    "tariff_cycle": "semanal",
+    "price_simples": 0.1086,
+    "fixed_eur_day": 0.3,
+    "grid_power_sensor": "sensor.grid_power",
+}
+BATTERY = {
+    "capacity_kwh": 5.0,
+    "self_discharge_w": 19.0,
+    "mode_select": "select.marstek_force_mode",
+    "charge_power_number": "number.marstek_set_charge_power",
+    "rs485_switch": "switch.marstek_rs485",
+    "work_mode_select": "select.marstek_work_mode",
+    "max_discharge_power_number": CAP,
+    "battery_power_sensor": "sensor.marstek_power",
+}
+
+
+async def _setup(hass: HomeAssistant, missing: str | None = None) -> MockConfigEntry:
+    """Load a current-schema entry with one battery subentry."""
+    await hass.config.async_set_time_zone("Europe/Lisbon")
+    hass.states.async_set("sensor.grid_power", "500")
+    hass.states.async_set("sensor.marstek_power", "0")
+    hass.states.async_set(CAP, "2500")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        version=3,
+        data={k: v for k, v in DATA.items() if k != missing},
+        subentries_data=[
+            ConfigSubentryData(
+                data={k: v for k, v in BATTERY.items() if k != missing},
+                subentry_type="battery",
+                title="Battery",
+                unique_id=None,
+            )
+        ],
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+def _enabled_at_3_kw(entry: MockConfigEntry) -> None:
+    """Enable without the service call, which the mocks below replace."""
+    limiter = entry.runtime_data.power_limiter
+    limiter.limit_w = 3000.0
+    limiter.enabled = True
+
+
+def _values(calls: list[ServiceCall], entity_id: str) -> list[float]:
+    return [c.data["value"] for c in calls if c.data["entity_id"] == entity_id]
+
+
+async def test_the_meter_drives_support_and_charging(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """4.3 kW at a 3 kW limit caps anti-feed at 1.3 kW; 1 kW charges."""
+    freezer.move_to(WINTER_THURSDAY)
+    entry = await _setup(hass)
+    _enabled_at_3_kw(entry)
+    numbers = async_mock_service(hass, "number", "set_value")
+    selects = async_mock_service(hass, "select", "select_option")
+    async_mock_service(hass, "switch", "turn_on")
+    async_mock_service(hass, "switch", "turn_off")
+
+    hass.states.async_set("sensor.grid_power", "1000")
+    await hass.async_block_till_done()
+    assert _values(numbers, "number.marstek_set_charge_power")[-1] == 2000.0
+    assert selects[-1].data["option"] == "charge"
+
+    # Meter first, battery still reported idle: its own 2 kW is not house.
+    hass.states.async_set("sensor.marstek_power", "-2000")
+    hass.states.async_set("sensor.grid_power", "6300")
+    await hass.async_block_till_done()
+    assert _values(numbers, CAP) == [1300.0]
+    assert selects[-1].data["option"] == "anti_feed"
+    assert entry.runtime_data.executor.last_action == "discharge"
+
+
+async def test_the_entities_control_the_limiter(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Default 4400 W and off; both entities act on the limiter."""
+    freezer.move_to(WINTER_THURSDAY)
+    entry = await _setup(hass)
+    limiter = entry.runtime_data.power_limiter
+    assert hass.states.get(SWITCH).state == "off"
+    assert float(hass.states.get(LIMIT).state) == 4400.0
+    assert hass.states.get(SUPPORT).attributes["status"] == "off"
+    await hass.services.async_call(
+        "number", "set_value", {"entity_id": LIMIT, "value": 3000}, blocking=True
+    )
+    await hass.services.async_call(
+        "switch", "turn_on", {"entity_id": SWITCH}, blocking=True
+    )
+    assert (limiter.limit_w, limiter.enabled) == (3000.0, True)
+    await hass.services.async_call(
+        "switch", "turn_off", {"entity_id": SWITCH}, blocking=True
+    )
+    assert limiter.enabled is False
+
+
+async def test_the_mode_survives_a_restart(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A restart must not silently drop the protection."""
+    freezer.move_to(WINTER_THURSDAY)
+    mock_restore_cache(hass, [State(SWITCH, "on")])
+    entry = await _setup(hass)
+    assert entry.runtime_data.power_limiter.enabled is True
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["max_discharge_power_number", "battery_power_sensor", "grid_power_sensor"],
+)
+async def test_the_mode_is_absent_without_its_entities(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, missing: str
+) -> None:
+    """No half-working switch: every ingredient or nothing."""
+    freezer.move_to(WINTER_THURSDAY)
+    entry = await _setup(hass, missing)
+    assert entry.runtime_data.power_limiter is None
+    for entity_id in (SWITCH, LIMIT, SUPPORT):
+        assert hass.states.get(entity_id) is None

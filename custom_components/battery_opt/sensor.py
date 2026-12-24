@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from .coordinator import BatteryOptCoordinator
     from .core.tariff import Tariff
     from .executor import BatteryOptExecutor
+    from .power_limit import PowerLimiter
 
 
 async def async_setup_entry(
@@ -86,6 +87,8 @@ async def async_setup_entry(
 ) -> None:
     """Create the plan, savings, price, load-MAE and cost sensors."""
     runtime = entry.runtime_data
+    if runtime.power_limiter is not None:
+        async_add_entities([PowerLimitSensor(entry.entry_id, runtime.power_limiter)])
     async_add_entities(
         [
             PlanSensor(
@@ -104,6 +107,56 @@ async def async_setup_entry(
             RealisedSavingsSensor(runtime.coordinator, entry.entry_id),
         ]
     )
+
+
+class PowerLimitSensor(SensorEntity):
+    """
+    What the battery is covering for the power limit (ADR-0013), in W.
+
+    Polled on HA's default interval rather than written on every meter
+    event: this is for watching, not for control.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Power limit support"
+    _attr_icon = "mdi:transmission-tower-import"
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfPower.WATT
+    _attr_should_poll = True
+
+    def __init__(self, entry_id: str, limiter: PowerLimiter) -> None:
+        """Bind to the limiter."""
+        self._attr_unique_id = f"{entry_id}_power_limit_support"
+        self._attr_device_info = device_info_for(entry_id)
+        self._limiter = limiter
+
+    @property
+    def native_value(self) -> float:
+        """Measured battery output while the house is over the limit."""
+        return self._limiter.support_w if self._status == "supporting" else 0.0
+
+    @property
+    def _status(self) -> str:
+        limiter = self._limiter
+        if not limiter.enabled:
+            return "off"
+        if limiter.fallback:
+            return "suspended"
+        house_w = limiter.house_load_w
+        if house_w is None:
+            return "waiting"
+        return "supporting" if house_w > limiter.limit_w else "under_limit"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Why, and whether the battery is enough."""
+        return {
+            "status": self._status,
+            "house_load_w": self._limiter.house_load_w,
+            "limit_w": self._limiter.limit_w,
+            "shortfall_w": self._limiter.shortfall_w,
+        }
 
 
 class QuarterHourMixin(SensorEntity):

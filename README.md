@@ -111,6 +111,17 @@ optional SoC sensor the plan still charges correctly but its
 published SoC line reads pessimistically (it assumes an empty pack
 each day), which is the best reason yet to configure one.
 
+**Power-limit mode (ADR-0013).** `switch.battery_opt_power_limit_mode`
+keeps grid import at `number.battery_opt_power_limit`. With a 3000 W
+limit and the house at 4300 W, the battery supplies 1300 W. Below the
+limit it charges from the spare power, whatever the price. It works on
+top of the current plan, **including UPS mode**, so peaks can use up the
+outage reserve. It needs the grid power sensor and, on every battery,
+the power sensor and the `max_discharge_power` number, which the
+integration then manages. The battery gives at most 2500 W, and short
+spikes pass before it reacts. Run the bench list in
+`docs/validation-checklist.md` before relying on it.
+
 **Optional entities**, each degrading gracefully when unset:
 
 | Config field | Enables |
@@ -140,6 +151,9 @@ All grouped under one **Battery Opt** service device.
 | `switch.battery_opt_executor_actuation` | **Manual override** (active mode): off = the executor keeps planning and validating but skips every battery write, so you can drive the battery yourself; re-enabling replays the full transition sequence. Default on, restored across restarts |
 | `switch.battery_opt_charge_loop_actuation` | Manual override for the charge-power loop: off = it keeps computing but writes no setpoints (shown only when the loop's sensors are configured) |
 | `switch.battery_opt_ups_mode` | **UPS mode** (ADR-0011): on = the battery stops arbitraging and is held as backup — it still charges on the day's cheapest energy but never discharges. Applies immediately, not at the next quarter. Default off, restored across restarts; present in planning-only mode too |
+| `switch.battery_opt_power_limit_mode` | **Power-limit mode** (ADR-0013). Default off, restored across restarts; shown only when its entities are configured |
+| `number.battery_opt_power_limit` | The import limit in W: exact, no hidden margin. Default 4400 |
+| `sensor.battery_opt_power_limit_support` | Power the battery is supplying for the limit (W); `status` (`off` / `waiting` / `under_limit` / `supporting` / `suspended`), `house_load_w` (peak of the last minute), `limit_w` and `shortfall_w` (import still over the limit) in attributes |
 | `button.battery_opt_recalculate_plan` | Force an immediate full recomputation — refetch prices, rebuild the load forecast, re-solve today's plan and tomorrow's preview — without waiting for the 15-minute poll. Recomputes only; actuation stays with the executor (next quarter tick, or press Apply plan) |
 | `button.battery_opt_apply_plan` | Run an executor tick now (active mode): apply the current quarter's state without waiting for the boundary. It is the real tick — validation, the override switch and the health latch all apply — and it writes nothing if the state is already commanded. Handy right after re-enabling the actuation switch |
 

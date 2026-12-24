@@ -26,6 +26,7 @@ from custom_components.battery_opt.driver import (
     FakeDriver,
 )
 from custom_components.battery_opt.executor import BatteryOptExecutor, DynamicDayPlan
+from custom_components.battery_opt.power_limit import PowerLimiter, PowerSample
 
 PARAMS = BatteryParams()
 
@@ -717,3 +718,166 @@ def test_a_rejected_ups_plan_is_not_re_adopted_every_tick() -> None:
     # ups-fallback, but only the thrash rebuilds the plan.
     assert executor.plan is demoted
     assert executor.last_action == "hold"
+
+
+# --- power limit (ADR-0013) ------------------------------------------
+#
+# Same winter Thursday: 08:00 is HOLD and 10:00 DISCHARGE on the static
+# plan, 00:00 is CHARGE.
+
+HOLD_AT = datetime(2026, 1, 15, 8, 0)
+CHARGE_AT = datetime(2026, 1, 15, 0, 0)
+PONTA_AT = datetime(2026, 1, 15, 10, 0)
+
+
+def _limited(
+    driver: FakeDriver, *, ups: bool = False
+) -> tuple[BatteryOptExecutor, PowerLimiter, list[float]]:
+    """Build an executor with an enabled 3 kW limiter and its clock."""
+    clock = [1000.0]
+    executor = _ups_executor(driver, ups=[ups])
+    limiter = PowerLimiter(lambda: clock[0], p_max_w=2500.0)
+    limiter.limit_w = 3000.0
+    limiter.enabled = True
+    executor.power_limiter = limiter
+    return executor, limiter, clock
+
+
+def _see(
+    limiter: PowerLimiter, clock: list[float], house_w: float, charge_w: float = 0.0
+) -> None:
+    """Feed a reading taken well after the last command settled."""
+    clock[0] += 10
+    limiter.observe(PowerSample(house_w + charge_w, charge_w, clock[0], clock[0]))
+
+
+@pytest.mark.parametrize("ups", [False, True])
+def test_excess_is_capped_before_anti_feed_engages(ups: bool) -> None:  # noqa: FBT001
+    """Cap first, or the battery briefly serves the whole house; UPS too."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver, ups=ups)
+    _see(limiter, clock, 4300.0)
+    asyncio.run(executor.tick(HOLD_AT))
+    assert driver.calls == [
+        ("set_discharge_limit", 1300.0),
+        ("set_state", ("discharge", None, None)),
+    ]
+    assert executor.last_action == "discharge"
+
+
+def test_spare_power_charges_to_full_in_a_hold_quarter() -> None:
+    """Below the limit the battery refills, then follows the headroom."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver)
+    _see(limiter, clock, 1200.0)
+    asyncio.run(executor.tick(HOLD_AT))
+    assert driver.calls[-1] == ("set_state", ("charge", 1800.0, 100.0))
+    assert executor.limit_charging is True
+    _see(limiter, clock, 1500.0, charge_w=1800.0)
+    asyncio.run(executor.tick(HOLD_AT))
+    assert driver.calls[-1] == ("set_charge_power", 1500.0)
+
+
+def test_steady_readings_write_nothing() -> None:
+    """A tick every few seconds must not become a write every few seconds."""
+    for house_w in (1200.0, 3000.0, 4300.0):
+        driver = FakeDriver()
+        executor, limiter, clock = _limited(driver)
+        _see(limiter, clock, house_w)
+        asyncio.run(executor.tick(HOLD_AT))
+        written = len(driver.calls)
+        for _ in range(5):
+            clock[0] += 4
+            asyncio.run(executor.tick(HOLD_AT))
+        assert len(driver.calls) == written
+
+
+def test_an_unchanged_command_settles() -> None:
+    """Repeated ticks do not restart the battery reading's settling."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver)
+    _see(limiter, clock, 4300.0)
+    asyncio.run(executor.tick(HOLD_AT))
+    for _ in range(5):
+        clock[0] += 4
+        limiter.observe(PowerSample(3000.0, -1300.0, clock[0], clock[0]))
+        asyncio.run(executor.tick(HOLD_AT))
+    assert limiter.house_load_w == 4300.0
+    clock[0] += 61
+    limiter.observe(PowerSample(3000.0, -1300.0, clock[0], clock[0]))
+    assert limiter.house_load_w == 4300.0
+
+
+def test_switching_off_stops_support_then_lifts_the_cap() -> None:
+    """Nothing the mode wrote may outlive it."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver)
+    _see(limiter, clock, 4300.0)
+    asyncio.run(executor.tick(HOLD_AT))
+    limiter.enabled = False
+    asyncio.run(executor.tick(HOLD_AT))
+    assert driver.calls[-2:] == [
+        ("set_state", ("hold", None, None)),
+        ("set_discharge_limit", 2500.0),
+    ]
+
+
+def test_planned_discharge_is_uncapped() -> None:
+    """Ponta arbitrage keeps covering the whole house."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver)
+    _see(limiter, clock, 4300.0)
+    asyncio.run(executor.tick(PONTA_AT))
+    assert driver.calls == [
+        ("set_discharge_limit", 2500.0),
+        ("set_state", ("discharge", None, None)),
+    ]
+
+
+def test_handing_a_charge_back_restores_the_plans_target() -> None:
+    """The limiter charges to 100%; the plan's own entry is replayed."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver)
+    _see(limiter, clock, 1200.0)
+    asyncio.run(executor.tick(CHARGE_AT))
+    limiter.enabled = False
+    asyncio.run(executor.tick(CHARGE_AT))
+    assert driver.calls[-3] == ("set_state", ("hold", None, None))
+    assert driver.calls[-2][1][:2] == ("charge", 2000.0)
+    assert executor.limit_charging is False
+
+
+def test_a_failed_setpoint_is_written_again() -> None:
+    """The real driver skips a repeated CHARGE; the retry must not rely on it."""
+
+    class SetpointFails(FakeDriver):
+        fail = False
+
+        async def set_charge_power(self, watts: float) -> None:
+            if self.fail:
+                msg = "injected"
+                raise DriverError(msg)
+            await super().set_charge_power(watts)
+
+    driver = SetpointFails()
+    executor, limiter, clock = _limited(driver)
+    _see(limiter, clock, 1200.0)
+    asyncio.run(executor.tick(HOLD_AT))
+    driver.fail = True
+    _see(limiter, clock, 1500.0, charge_w=1800.0)
+    asyncio.run(executor.tick(HOLD_AT))
+    asyncio.run(executor.tick(HOLD_AT))
+    assert driver.calls[-2:] == [
+        ("set_state", ("hold", None, None)),
+        ("set_state", ("charge", 1500.0, 100.0)),
+    ]
+
+
+def test_actuation_off_keeps_the_limiter_from_writing() -> None:
+    """The manual override outranks the power limit."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver)
+    executor.actuation_enabled = False
+    _see(limiter, clock, 4300.0)
+    asyncio.run(executor.tick(HOLD_AT))
+    assert driver.calls == []

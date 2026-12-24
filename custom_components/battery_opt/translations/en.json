@@ -153,6 +153,7 @@
             "charge_to_soc_number": "Charge-to-SoC backstop entity (charge_to_soc, optional)",
             "charge_cutoff_number": "Charge ceiling cutoff entity (charging_cutoff_capacity, optional)",
             "discharge_cutoff_number": "Discharge floor cutoff entity (discharging_cutoff_capacity, optional)",
+            "max_discharge_power_number": "Anti-feed cap entity (max_discharge_power, optional - required by the power limit mode, which then manages it)",
             "battery_power_sensor": "This battery's power sensor (W, HA convention: positive = discharging)",
             "capacity_kwh": "Usable capacity of this battery (kWh)",
             "self_discharge_w": "Standby self-discharge of this battery (W)"
@@ -169,6 +170,7 @@
             "charge_to_soc_number": "Charge-to-SoC backstop entity (charge_to_soc, optional)",
             "charge_cutoff_number": "Charge ceiling cutoff entity (charging_cutoff_capacity, optional)",
             "discharge_cutoff_number": "Discharge floor cutoff entity (discharging_cutoff_capacity, optional)",
+            "max_discharge_power_number": "Anti-feed cap entity (max_discharge_power, optional - required by the power limit mode, which then manages it)",
             "battery_power_sensor": "This battery's power sensor (W, HA convention: positive = discharging)",
             "capacity_kwh": "Usable capacity of this battery (kWh)",
             "self_discharge_w": "Standby self-discharge of this battery (W)"

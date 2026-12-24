@@ -49,6 +49,10 @@ The flag is read live on every tick, and the fallback when no UPS
 plan has been published is another UPS plan — never the static
 schedule, which discharges.
 
+Power limit (ADR-0013): when the limiter has a decision it replaces the
+planned state for that tick, UPS mode included. The plan itself is
+untouched and resumes as soon as the limiter steps aside.
+
 This module is HA-free like the driver: the quarter-hour timer and
 the notification service live in the integration __init__; tests
 drive tick() directly.
@@ -56,6 +60,7 @@ drive tick() directly.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import math
 from typing import TYPE_CHECKING, Literal
@@ -74,6 +79,7 @@ if TYPE_CHECKING:
 
     from .core.tariff import Tariff
     from .driver import BatteryDriver, BatteryState
+    from .power_limit import LimitDecision, PowerLimiter
 
     PlanFactory = Callable[
         [date, Sequence[float], Sequence[float], BatteryParams], Plan
@@ -210,6 +216,13 @@ class BatteryOptExecutor:
         # Manual override (switch.battery_opt_executor_actuation):
         # False = keep computing everything, skip the driver writes.
         self.actuation_enabled = True
+        # ADR-0013: set by the shell when its entities are configured.
+        self.power_limiter: PowerLimiter | None = None
+        # Net charge last commanded for the limiter (charge-positive);
+        # None = the plan is in control.
+        self._limit_command_w: float | None = None
+        # Ticks also come from meter events now, so they can overlap.
+        self._tick_lock = asyncio.Lock()
 
     def add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
         """Register a state-change callback; returns the remover."""
@@ -402,8 +415,94 @@ class BatteryOptExecutor:
         pct = math.ceil(soc_end_kwh / params.cap_usable_kwh * 100.0)
         return min(100.0, pct + BACKSTOP_MARGIN_PCT)
 
+    @property
+    def limit_charging(self) -> bool:
+        """Whether the power limiter, not the charge loop, owns the setpoint."""
+        return self._limit_command_w is not None and self._limit_command_w > 0
+
+    async def _apply_plan(
+        self, desired: Action, plan: Plan, params: BatteryParams, index: int
+    ) -> None:
+        """Apply the planned state, with anti-feed uncapped."""
+        if self.limit_charging and self._commanded_state == desired == "charge":
+            await self._pause_charge()
+        self._limit_command_w = None
+        if desired != self._commanded_state:
+            # ADR-0007: entry power comes from the charge-power
+            # loop (or its fallback), never from the plan; within
+            # CHARGE the loop owns every subsequent setpoint.
+            entry_w = self._get_charge_entry_w() if desired == "charge" else None
+            target = (
+                self._charge_window_target_pct(plan, params, index)
+                if desired == "charge"
+                else None
+            )
+            await self._driver.set_state(
+                desired,
+                charge_power_w=entry_w,
+                target_soc_pct=target,
+            )
+            self._commanded_state = desired
+            if entry_w is not None:
+                self._on_charge_entry(entry_w)
+        if self.power_limiter is not None:
+            # Last, so a support that just ended is stopped before its
+            # cap is lifted. The driver skips equal values.
+            await self._driver.set_discharge_limit(self.power_limiter.p_max_w)
+
+    async def _apply_limit(self, decision: LimitDecision) -> None:
+        """
+        Apply a power-limit decision (ADR-0013).
+
+        The cap lands before anti-feed engages, so the battery never
+        serves the whole house in between.
+        """
+        limiter = self.power_limiter
+        state, watts = decision.state, decision.power_w
+        net_charge_w = watts if state == "charge" else -watts
+        # Meter events arrive every few seconds: only a CHANGE is a new
+        # command, or the battery reading would never count as settled.
+        changed = (
+            state != self._commanded_state or net_charge_w != self._limit_command_w
+        )
+        if not changed:
+            return
+        if state == "charge":
+            if self._commanded_state == "charge" and self.limit_charging:
+                await self._driver.set_charge_power(watts)
+            else:
+                # Through HOLD: the driver skips a repeated CHARGE, which
+                # after a failed write would lose the new setpoint, and
+                # it writes the SoC target only on entry.
+                await self._pause_charge()
+                await self._driver.set_state(
+                    "charge", charge_power_w=watts, target_soc_pct=100.0
+                )
+        else:
+            if state == "discharge":
+                await self._driver.set_discharge_limit(watts)
+            if state != self._commanded_state:
+                await self._driver.set_state(state)
+        self._commanded_state = state
+        self._limit_command_w = net_charge_w
+        limiter.mark_command(net_charge_w)
+
+    async def _pause_charge(self) -> None:
+        """
+        Drop to HOLD so the next CHARGE entry rewrites its SoC target.
+
+        The plan stops at its own target and the limiter at 100%; the
+        driver writes the target only when it enters CHARGE.
+        """
+        await self._driver.set_state("hold")
+        self._commanded_state = "hold"
+
     async def tick(self, now: datetime) -> None:
         """Validate, then apply the current interval's battery state."""
+        async with self._tick_lock:
+            await self._tick(now)
+
+    async def _tick(self, now: datetime) -> None:
         plan, plan_params = self._ensure_plan(now)
         violations = validate_plan(
             plan, self._plan_load_w, self._plan_solar_w, plan_params
@@ -444,34 +543,24 @@ class BatteryOptExecutor:
             if plan.discharge_w[index] > 0
             else "hold"
         )
+        limiter = self.power_limiter
+        decision = None if limiter is None else limiter.decide(desired)
         if not self.actuation_enabled:
             # Manual override: everything above still ran (plan and
             # validation) — only the driver write is skipped. The
             # commanded state is forgotten so re-enabling replays the
             # FULL transition: the user may have changed anything.
             self._commanded_state = None
-            self.last_action = desired
+            self._limit_command_w = None
+            self.last_action = desired if decision is None else decision.state
             self._set_health(healthy=True, status="ok (actuation disabled)")
             return
         try:
-            if desired != self._commanded_state:
-                # ADR-0007: entry power comes from the charge-power
-                # loop (or its fallback), never from the plan; within
-                # CHARGE the loop owns every subsequent setpoint.
-                entry_w = self._get_charge_entry_w() if desired == "charge" else None
-                target = (
-                    self._charge_window_target_pct(plan, plan_params, index)
-                    if desired == "charge"
-                    else None
-                )
-                await self._driver.set_state(
-                    desired,
-                    charge_power_w=entry_w,
-                    target_soc_pct=target,
-                )
-                self._commanded_state = desired
-                if entry_w is not None:
-                    self._on_charge_entry(entry_w)
+            if decision is not None:
+                await self._apply_limit(decision)
+                desired = decision.state
+            else:
+                await self._apply_plan(desired, plan, plan_params, index)
         except DriverUnavailableError as err:
             self._commanded_state = None  # unknown: replay next tick
             self._set_health(healthy=False, status=f"driver unavailable: {err}")

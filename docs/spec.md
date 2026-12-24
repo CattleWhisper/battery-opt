@@ -471,6 +471,22 @@ Executed 2026-08-11 — all seven answered; full results register in
 7. Confirm polling at the configured scan interval suppresses the
    watchdog indefinitely. — **Moot: no watchdog (item 1)**
 
+### Power-limit mode (ADR-0013)
+
+`switch.battery_opt_power_limit_mode` holds grid import at
+`number.battery_opt_power_limit` (exact, W). On each meter reading, for
+planned CHARGE and HOLD quarters:
+
+- house over the limit → anti-feed with `max_discharge_power` (44003)
+  set to the excess, rounded up to 50 W. The cap is written first;
+- house under the limit → force-charge at `limit - house`, rounded down
+  to 50 W; HOLD when that is under 100 W.
+
+Planned DISCHARGE quarters run uncapped. The house load is the highest
+of the last 60 s. Missing or silent (120 s) sensors suspend the mode,
+notify once and run the plan. The actuation override, plan validation
+and three-strike health policy all still apply.
+
 ### UPS mode (ADR-0011)
 
 `switch.battery_opt_ups_mode` replaces the day's plan with one that
@@ -597,7 +613,8 @@ interplay against one meter, the no-watchdog check per unit/firmware.
 
 **Never**
 - Discharge while UPS mode is on — including on every fallback and
-  failure path (ADR-0011)
+  failure path (ADR-0011). One exception: the owner-enabled power
+  limit covering the load above it (ADR-0013)
 - Export to the grid, even at a favourable price
 - Actuate without checking `binary_sensor.battery_opt_healthy`
 - Open a second Modbus connection

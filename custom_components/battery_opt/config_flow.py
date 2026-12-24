@@ -47,6 +47,7 @@ from .const import (
     CONF_GRID_ENERGY_SENSOR,
     CONF_GRID_POWER_SENSOR,
     CONF_LOAD_SENSOR,
+    CONF_MAX_DISCHARGE_POWER_NUMBER,
     CONF_MODE_SELECT,
     CONF_PLAN_WEAR,
     CONF_RESERVE_FLOOR_PCT,
@@ -243,6 +244,11 @@ def _battery_schema(current: dict[str, Any]) -> vol.Schema:
             vol.Optional(
                 CONF_DISCHARGE_CUTOFF_NUMBER,
                 description=suggested(CONF_DISCHARGE_CUTOFF_NUMBER),
+            ): _entity("number"),
+            # Anti-feed cap (ADR-0013): needed for the power-limit mode.
+            vol.Optional(
+                CONF_MAX_DISCHARGE_POWER_NUMBER,
+                description=suggested(CONF_MAX_DISCHARGE_POWER_NUMBER),
             ): _entity("number"),
             # This unit's own power (W, HA battery convention): the
             # ADR-0007 loop and the realised tracker need the COMPLETE

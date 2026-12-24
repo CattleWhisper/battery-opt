@@ -113,6 +113,26 @@ in `docs/findings.md`.
       shipped 2026-08-13, default on, so going dynamic is a config
       toggle, not a code change
 
+## Power-limit mode bench (ADR-0013) — before relying on it
+
+Supervised, battery between 40% and 80%, watching the meter.
+
+- [ ] With executor actuation off, put the battery in anti-feed and set
+      `max_discharge_power` to 500 W: output stays at or under 500 W
+      with the house well above it. **If not, do not use the mode.**
+- [ ] Raise it to 1000 W while discharging: note how many seconds the
+      output takes to follow
+- [ ] Drop the house load below the cap: no export on the meter
+- [ ] Set it back to 2500 W, power-cycle the battery and read it again.
+      A value that survives suggests a persistent register: then watch
+      the number of writes per day
+- [ ] Mode on, limit about 500 W above the idle load: switch on a 2 kW
+      appliance. Import returns to the limit; note the seconds
+- [ ] Switch the appliance off: support ends after about a minute and
+      charging starts without passing the limit
+- [ ] Mode off: battery follows the plan, `max_discharge_power` reads
+      2500 W
+
 ## Ongoing / calendar-driven
 
 - [ ] **First invoice month reconciled manually** against

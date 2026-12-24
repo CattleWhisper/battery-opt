@@ -25,6 +25,7 @@ from .const import (
     CONF_CHARGE_POWER_NUMBER,
     CONF_CHARGE_TO_SOC_NUMBER,
     CONF_DISCHARGE_CUTOFF_NUMBER,
+    CONF_MAX_DISCHARGE_POWER_NUMBER,
     CONF_MODE_SELECT,
     CONF_RS485_SWITCH,
     CONF_SELF_DISCHARGE_W,
@@ -61,6 +62,7 @@ def _unit_from(data: Mapping[str, Any]) -> BatteryUnit:
             charge_to_soc_number=data.get(CONF_CHARGE_TO_SOC_NUMBER),
             charge_cutoff_number=data.get(CONF_CHARGE_CUTOFF_NUMBER),
             discharge_cutoff_number=data.get(CONF_DISCHARGE_CUTOFF_NUMBER),
+            max_discharge_power_number=data.get(CONF_MAX_DISCHARGE_POWER_NUMBER),
         ),
         capacity_kwh=float(data.get(CONF_CAPACITY_KWH, DEFAULT_CAPACITY_KWH)),
         self_discharge_w=float(
@@ -137,3 +139,10 @@ def fleet_soc_sensors(entry: Any) -> list[str]:
     merged = {**entry.data, **entry.options}
     sensor = merged.get(CONF_SOC_SENSOR)
     return [sensor] if sensor else []
+
+
+def limit_ready(units: list[BatteryUnit]) -> bool:
+    """Whether EVERY unit can take part in the power limit (ADR-0013)."""
+    return bool(units) and all(
+        unit.power_sensor and unit.entities.max_discharge_power_number for unit in units
+    )

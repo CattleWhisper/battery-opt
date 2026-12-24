@@ -35,9 +35,10 @@ from .const import (
     DEFAULT_TARIFF_OPTION,
     DEFAULT_TARIFF_PRICING,
     DEVICE_MAX_CHARGE_W,
+    DEVICE_MAX_DISCHARGE_W,
     SUBENTRY_TYPE_BATTERY,
 )
-from .fleet import battery_units
+from .fleet import battery_units, limit_ready
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -51,8 +52,9 @@ if TYPE_CHECKING:
     from .coordinator import BatteryOptCoordinator
     from .executor import BatteryOptExecutor
     from .fleet import BatteryUnit
+    from .power_limit import PowerLimiter
 
-PLATFORMS: list[str] = ["binary_sensor", "button", "sensor", "switch"]
+PLATFORMS: list[str] = ["binary_sensor", "button", "number", "sensor", "switch"]
 
 # Config-entry schema version; must match BatteryOptConfigFlow.VERSION.
 # v2 = ADR-0009 fleet shape (batteries live in subentries).
@@ -95,6 +97,9 @@ class BatteryOptRuntime:
     coordinator: BatteryOptCoordinator
     executor: BatteryOptExecutor | None
     charge_loop: ChargePowerLoop | None = None
+    # ADR-0013: None until the meter and every battery's power sensor
+    # and max_discharge_power entity are configured.
+    power_limiter: PowerLimiter | None = None
 
 
 def _read_power_w(hass: HomeAssistant, entity_id: str) -> float | None:
@@ -194,7 +199,10 @@ def _wire_actuation(  # noqa: PLR0913 - one wiring point, many collaborators
     charge_loop = ChargePowerLoop(
         driver,
         get_inputs=_power_inputs,
-        is_charging=lambda: executor.last_action == "charge",
+        # ADR-0013: while the power limiter charges, it owns the setpoint.
+        is_charging=lambda: (
+            executor.last_action == "charge" and not executor.limit_charging
+        ),
         p_max_w=DEVICE_MAX_CHARGE_W * len(units),
     )
     loop_holder["loop"] = charge_loop
@@ -206,6 +214,74 @@ def _wire_actuation(  # noqa: PLR0913 - one wiring point, many collaborators
         async_track_state_change_event(hass, [grid_power_id], _on_power_update)
     )
     return executor, charge_loop
+
+
+def _read_age_s(hass: HomeAssistant, entity_id: str) -> float:
+    """Seconds since the entity last reported, even an unchanged value."""
+    from homeassistant.util import dt as dt_util  # noqa: PLC0415
+
+    state = hass.states.get(entity_id)
+    if state is None:
+        return float("inf")
+    return max(0.0, (dt_util.utcnow() - state.last_reported).total_seconds())
+
+
+def _wire_power_limiter(
+    hass: HomeAssistant,
+    entry: BatteryOptConfigEntry,
+    grid_power_id: str,
+    executor: BatteryOptExecutor,
+    units: list[BatteryUnit],
+) -> PowerLimiter:
+    """Feed the ADR-0013 limiter and let it drive the executor."""
+    from datetime import timedelta  # noqa: PLC0415
+
+    from homeassistant.helpers.event import (  # noqa: PLC0415
+        async_track_state_change_event,
+        async_track_time_interval,
+    )
+    from homeassistant.util import dt as dt_util  # noqa: PLC0415
+
+    from .power_limit import PowerLimiter, PowerSample  # noqa: PLC0415
+
+    def _notify(message: str) -> None:
+        hass.async_create_task(
+            hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {"title": "Battery Opt", "message": message},
+            )
+        )
+
+    limiter = PowerLimiter(
+        time.monotonic, _notify, p_max_w=DEVICE_MAX_DISCHARGE_W * len(units)
+    )
+    battery_ids = [unit.power_sensor for unit in units if unit.power_sensor]
+
+    async def _on_power(_event: Any) -> None:
+        now = time.monotonic()
+        powers = [_read_power_w(hass, entity_id) for entity_id in battery_ids]
+        limiter.observe(
+            PowerSample(
+                grid_import_w=_read_power_w(hass, grid_power_id),
+                # HA convention is discharge-positive; the limiter's is not.
+                battery_charge_w=None if None in powers else -sum(powers),
+                grid_read_at=now - _read_age_s(hass, grid_power_id),
+                battery_read_at=now - max(_read_age_s(hass, i) for i in battery_ids),
+            )
+        )
+        if limiter.enabled:
+            await executor.tick(dt_util.now())
+
+    entry.async_on_unload(
+        async_track_state_change_event(hass, [grid_power_id], _on_power)
+    )
+    # A dead meter sends no events: the timer is what notices.
+    entry.async_on_unload(
+        async_track_time_interval(hass, _on_power, timedelta(seconds=10))
+    )
+    executor.power_limiter = limiter
+    return limiter
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -331,12 +407,21 @@ async def async_setup_entry(
 
     executor = None
     charge_loop = None
+    power_limiter = None
     if driver is not None:
         executor, charge_loop = _wire_actuation(
             hass, entry, merged, driver, coordinator, units
         )
+        grid_power_id = merged.get(CONF_GRID_POWER_SENSOR)
+        if grid_power_id and limit_ready(units):
+            power_limiter = _wire_power_limiter(
+                hass, entry, grid_power_id, executor, units
+            )
     entry.runtime_data = BatteryOptRuntime(
-        coordinator=coordinator, executor=executor, charge_loop=charge_loop
+        coordinator=coordinator,
+        executor=executor,
+        charge_loop=charge_loop,
+        power_limiter=power_limiter,
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 

@@ -300,3 +300,44 @@ def test_fake_driver_records_the_call_sequence() -> None:
         ("set_charge_power", 1500.0),
         ("set_state", ("hold", None, None)),
     ]
+
+
+# --- anti-feed cap (ADR-0013) ----------------------------------------
+
+CAP = "number.marstek_max_discharge_power"
+ENTITIES_CAP = MarstekEntities(
+    mode_select="select.marstek_force_mode",
+    charge_power_number="number.marstek_set_charge_power",
+    rs485_switch="switch.marstek_rs485_control_mode",
+    work_mode_select="select.marstek_user_work_mode",
+    max_discharge_power_number=CAP,
+)
+
+
+def test_discharge_limit_never_rewrites_an_equal_value() -> None:
+    """The register may be EEPROM: compare first, then write once."""
+    hass = _hass({CAP: "2500"})
+    driver = MarstekDriver(hass, ENTITIES_CAP)
+    asyncio.run(driver.set_discharge_limit(2500.0))
+    assert hass.services.calls == []
+    asyncio.run(driver.set_discharge_limit(1300.0))
+    asyncio.run(driver.set_discharge_limit(1300.0))
+    assert _summary(hass) == [("number", "set_value", CAP, 1300.0)]
+
+
+def test_discharge_limit_is_retried_after_a_failed_write() -> None:
+    """A failed write is not remembered as done."""
+    hass = _hass({CAP: "2500"})
+    driver = MarstekDriver(hass, ENTITIES_CAP)
+    hass.services.fail_next = 1
+    with pytest.raises(DriverError):
+        asyncio.run(driver.set_discharge_limit(1300.0))
+    asyncio.run(driver.set_discharge_limit(1300.0))
+    assert _summary(hass) == [("number", "set_value", CAP, 1300.0)]
+
+
+def test_discharge_limit_without_the_entity_is_a_no_op() -> None:
+    """Installs that never configure the cap see no new writes."""
+    hass = _hass()
+    asyncio.run(MarstekDriver(hass, ENTITIES).set_discharge_limit(1300.0))
+    assert hass.services.calls == []

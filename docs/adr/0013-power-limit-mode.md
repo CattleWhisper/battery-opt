@@ -1,0 +1,76 @@
+# ADR-0013: Power-limit mode — cover only the load above a limit, recharge below it
+
+**Status:** Accepted (owner, 2026-12-24); bench test pending · **Date:** 2026-12
+**Amends:** ADR-0011 (UPS "never discharges" gains one exception)
+**Relates to:** ADR-0006 (anti-feed), ADR-0007 (measured import)
+
+## Context
+
+The owner wants the battery to supply only the consumption above a
+configured limit: limit 3 kW, house 4.3 kW → battery 1.3 kW, meter
+3 kW. Below the limit the battery recharges from the spare power.
+Main-meter history (30 days to 2026-12-23) passes 4.6 kW on 12 days,
+with an 8.3 kW peak.
+
+Anti-feed as used so far covers the whole house. Force-discharge at a
+fixed setpoint exports when the load drops, and with no firmware
+watchdog it keeps discharging if Home Assistant dies.
+
+## Decision
+
+A switch (`Power limit mode`, default off) and a number (`Power limit`,
+W, default 4400) layer on top of whatever plan is active:
+
+| House load | Planned state | Battery |
+|---|---|---|
+| above the limit | CHARGE / HOLD | anti-feed, capped at the excess (50 W step, rounded up, device max 2500 W) |
+| below the limit | CHARGE / HOLD | charges at `limit - house` (rounded down); HOLD under 100 W |
+| any | DISCHARGE | planned full anti-feed, uncapped |
+
+- **Mechanism: anti-feed plus `max_discharge_power` (44003).** The
+  firmware still tracks the meter, so zero-export (invariant #1) stays
+  with it. The cap is written before anti-feed is engaged. If Home
+  Assistant dies, the battery keeps helping up to the last cap and
+  never exports.
+- **The number is the exact limit**, with no hidden margin. It applies
+  to charging too, replacing the 4400 W ceiling while the mode is on.
+- **Trailing 60 s peak.** Both directions use the highest house load
+  of the last 60 s: support rises at once and falls slowly, charging
+  falls at once and rises slowly. This also limits register writes.
+- **House load = grid import - battery charge.** The battery sensor
+  polls slower than the meter. Until it reports after a command (plus
+  a 5 s ramp), the load is taken at its lower bound, so the battery's
+  own charging is never mistaken for house load.
+- **It wins over UPS mode** (owner's choice): peaks may spend the
+  outage reserve, and below the 27% floor, because run-time floor
+  enforcement is the battery's (ADR-0008).
+- **Sensor loss** (missing, or silent for 120 s): notify once and
+  return to the normal plan until the readings come back.
+- The switch exists only when the grid meter and every battery's power
+  sensor and `max_discharge_power` entity are configured. From then on
+  the integration owns that entity and restores 2500 W when the mode
+  does not need a cap.
+
+## Consequences
+
+- Charging ignores price while the mode is on, including in cheias and
+  ponta. On a flat tariff this is free; on a periodic one it costs
+  money. This is the owner's explicit request.
+- Plans and SoC forecasts do not model the mode and will diverge.
+- An excess above 2500 W, or an empty battery, cannot be covered. The
+  sensor reports it as `shortfall_w`.
+- Reaction takes seconds (meter period plus Modbus), so short spikes
+  still pass the limit.
+- **Unverified on the device:** that anti-feed honours 44003, how fast
+  it follows, and whether 44003 is EEPROM-backed as the neighbouring
+  cutoffs are. See the bench list in `docs/validation-checklist.md`.
+
+## Alternatives rejected
+
+- **Force-discharge setpoint (42021):** exports on a load drop and
+  runs on after a crash.
+- **Uncapped anti-feed above the limit:** safe and uses only proven
+  registers, but spends the battery on the whole house. It is the
+  fallback if the bench test shows 44003 is unsuitable.
+- **A separate exclusive mode:** would leave peaks uncovered whenever
+  arbitrage or UPS is wanted.

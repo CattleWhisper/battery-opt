@@ -1,5 +1,5 @@
 """
-Owner-facing switches: two actuation gates and the UPS-mode selector.
+Owner-facing switches: two actuation gates and two mode selectors.
 
 - switch.battery_opt_executor_actuation — off: the 15-minute executor
   keeps planning, validating and guarding, but skips every driver
@@ -12,9 +12,12 @@ Owner-facing switches: two actuation gates and the UPS-mode selector.
 - switch.battery_opt_ups_mode — on: ADR-0011. The battery stops
   arbitraging and becomes a reserve; it still charges on the day's
   cheapest energy but never discharges.
+- switch.battery_opt_power_limit_mode — on: ADR-0013. The battery
+  covers the load above the power limit and charges from the spare
+  power below it, on top of whatever plan is active, UPS included.
 
-The two actuation gates default to ON, the UPS switch to OFF; all
-three restore their last state across restarts. The gates exist only
+The two actuation gates default to ON, the two modes to OFF; all
+restore their last state across restarts. The gates exist only
 when the component they gate runs (no battery → no gates), while UPS
 mode exists always: it changes the PLAN, which planning-only mode
 computes too.
@@ -37,6 +40,7 @@ if TYPE_CHECKING:
     from . import BatteryOptConfigEntry
     from .coordinator import BatteryOptCoordinator
     from .executor import BatteryOptExecutor
+    from .power_limit import PowerLimiter
 
 
 async def async_setup_entry(
@@ -66,6 +70,10 @@ async def async_setup_entry(
                 unique_suffix="charge_loop_actuation",
                 target=runtime.charge_loop,
             )
+        )
+    if runtime.power_limiter is not None and runtime.executor is not None:
+        entities.append(
+            PowerLimitSwitch(entry.entry_id, runtime.power_limiter, runtime.executor)
         )
     async_add_entities(entities)
 
@@ -176,3 +184,44 @@ class UpsModeSwitch(SwitchEntity, RestoreEntity):
         await self._coordinator.async_refresh()
         if self._executor is not None:
             await self._executor.tick(dt_util.now())
+
+
+class PowerLimitSwitch(SwitchEntity, RestoreEntity):
+    """ADR-0013: keep grid import at or under the power limit."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Power limit mode"
+    _attr_icon = "mdi:transmission-tower-import"
+
+    def __init__(
+        self, entry_id: str, limiter: PowerLimiter, executor: BatteryOptExecutor
+    ) -> None:
+        """Bind to the limiter that owns the flag."""
+        self._attr_unique_id = f"{entry_id}_power_limit_mode"
+        self._attr_device_info = device_info_for(entry_id)
+        self._limiter = limiter
+        self._executor = executor
+
+    @property
+    def is_on(self) -> bool:
+        """Whether the mode is on."""
+        return self._limiter.enabled
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last state; the next meter reading acts on it."""
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        self._limiter.enabled = last is not None and last.state == "on"
+
+    async def async_turn_on(self, **_kwargs: object) -> None:
+        """Start holding the limit now."""
+        await self._apply(enabled=True)
+
+    async def async_turn_off(self, **_kwargs: object) -> None:
+        """Hand the battery back to the plan and lift the cap now."""
+        await self._apply(enabled=False)
+
+    async def _apply(self, *, enabled: bool) -> None:
+        self._limiter.enabled = enabled
+        self.async_write_ha_state()
+        await self._executor.tick(dt_util.now())
