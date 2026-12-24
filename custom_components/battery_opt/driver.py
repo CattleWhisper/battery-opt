@@ -430,7 +430,8 @@ def allocate_charge_w(
         if overflow <= epsilon:
             break
         remaining = overflow
-    return [int(share // step_w) * step_w for share in shares]
+    # The slack keeps float error from flooring 2499.99... to 2450.
+    return [int((share + epsilon) // step_w) * step_w for share in shares]
 
 
 class FleetDriver(BatteryDriver):
@@ -438,8 +439,9 @@ class FleetDriver(BatteryDriver):
     Drive N units as one battery (ADR-0009, Task 16).
 
     States broadcast to every unit (each keeps its own three-strike
-    counter and commanded-state cache, so a failed unit replays its
-    own full transition next time). Charge power splits in
+    counter and commanded-state cache; after a failure the executor
+    invalidates them all, so every unit replays the next order and
+    none keeps the setpoint of the failed attempt). Charge power splits in
     capacity-proportional shares via `allocate_charge_w`. Every unit
     is always attempted — a transient failure on one must not leave
     another stuck in the previous state — and the WORST error raises

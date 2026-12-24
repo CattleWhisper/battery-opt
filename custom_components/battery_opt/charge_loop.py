@@ -23,7 +23,8 @@ The battery sensor lags the meter by up to its polling period, so the
 load comes from `HouseLoad`, not from the plain difference: after a
 cut, that difference would read as new headroom and breach the ceiling.
 
-Fail safe (spec §8): either sensor unavailable → fall back to the
+Fail safe (spec §8): either sensor unavailable, or the meter silent
+for METER_TIMEOUT_S → fall back to the
 conservative static 2000 W (the value proven safe under the old
 static-margin regime), flagged via `fallback`; sensor recovery resumes
 the loop automatically.
@@ -46,6 +47,9 @@ P_USABLE_W = 4400.0  # contracted 4.6 kVA minus the standing 200 W margin
 CHARGE_FALLBACK_W = 2000.0  # proven-safe static value when sensors drop out
 DEADBAND_W = 100.0  # meter noise must not chatter the register
 MIN_WRITE_INTERVAL_S = 5.0
+# A meter silent for this long is treated as lost (the power limiter's
+# SENSOR_TIMEOUT_S, for the same reason).
+METER_TIMEOUT_S = 120.0
 _POWER_STEP_W = 50.0  # marstek_modbus number entities step in 50 W
 
 

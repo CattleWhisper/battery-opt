@@ -332,7 +332,8 @@ against the contracted-power ceiling (the loop below).
 default ON):** with `dry_run` on, the executor actuates the chained
 static schedule and the coordinator's greedy stays advisory — the
 permanent dry-run. With it off, the executor adopts the coordinator's
-validated greedy for the day, published as `DynamicDayPlan` — the
+validated greedy, taking the newest one published on every tick (the
+coordinator solves again through the day), as `DynamicDayPlan` — the
 plan together with the params and load/solar vectors it was built
 with, so the executor's per-tick re-validation uses the same inputs
 (validating against the executor's own flat load would produce false

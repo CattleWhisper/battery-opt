@@ -314,3 +314,16 @@ async def test_an_unavailable_unit_outranks_a_transient_failure(
     fleet = FleetDriver(units, [5.0, 5.0], unit_max_w=UNIT_MAX_W)
     with pytest.raises(DriverUnavailableError):
         await fleet.set_state("hold")
+
+
+def test_allocation_reaches_the_fleet_maximum() -> None:
+    """Float error in the shares must not cost a unit its last 50 W step."""
+    assert allocate_charge_w(5000.0, [5.0, 5.12], unit_max_w=UNIT_MAX_W) == [
+        2500.0,
+        2500.0,
+    ]
+    for caps in ([2.56, 5.12], [5.0, 7.0, 10.24], [5.0, 5.12, 10.0]):
+        full = UNIT_MAX_W * len(caps)
+        assert allocate_charge_w(full, caps, unit_max_w=UNIT_MAX_W) == [
+            UNIT_MAX_W
+        ] * len(caps)

@@ -8,7 +8,9 @@ adopts the coordinator's validated capped-greedy plan for the day
 vectors it was built with, so re-validation cannot produce false
 violations), falling back to the chained static whenever no dynamic
 plan exists yet; a fallback day upgrades to the greedy on the first
-tick after the coordinator publishes it. An invalid dynamic plan is
+tick after the coordinator publishes it, and every later tick takes
+the newest published plan (the coordinator solves again through the
+day). An invalid dynamic plan is
 demoted to static, never actuated (decision 6 fail-closed). Every
 tick re-validates the whole plan against C-1..C-7 before touching the
 battery (spec §11) — an invalid plan means no actuation at all.
@@ -279,9 +281,12 @@ class BatteryOptExecutor:
         )
         if ups:
             return self._ensure_ups(today, cached=cached)
-        if cached and (not self.dynamic_enabled or self.plan_source == "greedy"):
+        if cached and not self.dynamic_enabled:
             return self.plan, self._plan_params
         if self.dynamic_enabled:
+            # Asked on every tick, like the UPS plan: the coordinator
+            # solves again through the day and the battery must follow
+            # what the sensors show.
             dynamic = self._get_dynamic_plan()
             if (
                 dynamic is not None
@@ -296,9 +301,10 @@ class BatteryOptExecutor:
                 self.plan_source = "greedy"
                 return dynamic.plan, dynamic.params
             if cached:
-                # Keep today's static fallback; the greedy is adopted
-                # on the first tick after the coordinator publishes it
-                # (e.g. the 00:00 tick precedes the 00:00:30 refresh).
+                # Keep today's plan: the static fallback until the
+                # coordinator publishes a greedy (the 00:00 tick comes
+                # before the 00:00:30 refresh), or the greedy in use
+                # when nothing newer is on offer.
                 return self.plan, self._plan_params
         return self._build_static(today)
 
@@ -500,8 +506,12 @@ class BatteryOptExecutor:
         # Marked before and after: a write takes seconds, and readings
         # keep coming while the battery is already following it.
         limiter.mark_command(net_charge_w)
+        adjusting = self._commanded_state == "charge" and self.limit_charging
+        # Owned from here on: the writes below take seconds, and the
+        # charge loop must not put its own setpoint on top of them.
+        self._limit_command_w = net_charge_w
         if state == "charge":
-            if self._commanded_state == "charge" and self.limit_charging:
+            if adjusting:
                 await self._driver.set_charge_power(watts)
             else:
                 # Through HOLD: the driver skips a repeated CHARGE, which
@@ -517,8 +527,17 @@ class BatteryOptExecutor:
             if state != self._commanded_state:
                 await self._driver.set_state(state)
         self._commanded_state = state
-        self._limit_command_w = net_charge_w
         limiter.mark_command(net_charge_w)
+
+    def _forget_commands(self) -> None:
+        """
+        Replay the next order in full, on every unit.
+
+        In a fleet the units that did obey would otherwise skip the
+        replay and keep the setpoint of the failed attempt.
+        """
+        self._commanded_state = None
+        self._driver.invalidate()
 
     async def _pause_charge(self) -> None:
         """
@@ -619,12 +638,12 @@ class BatteryOptExecutor:
             else:
                 await self._apply_plan(desired, plan, plan_params, index)
         except DriverUnavailableError as err:
-            self._commanded_state = None  # unknown: replay next tick
+            self._forget_commands()
             self._set_health(healthy=False, status=f"driver unavailable: {err}")
             return
         except DriverError as err:
             # Below the three-strike limit: retry next tick, stay as-is.
-            self._commanded_state = None
+            self._forget_commands()
             self.status = f"transient driver error: {err}"
             return
         self.last_action = desired

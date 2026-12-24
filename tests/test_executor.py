@@ -15,17 +15,22 @@ reserve floor is the battery's to manage.
 """
 
 import asyncio
+import dataclasses
+import math
 from datetime import date, datetime
 
 import pytest
 
+from custom_components.battery_opt.charge_loop import ChargePowerLoop
 from custom_components.battery_opt.core.calendar import TZ_PORTUGAL, quarter_index
 from custom_components.battery_opt.core.plan import BatteryParams, Plan
 from custom_components.battery_opt.driver import (
     DriverError,
     DriverUnavailableError,
     FakeDriver,
+    FleetDriver,
     MarstekDriver,
+    MarstekEntities,
 )
 from custom_components.battery_opt.executor import BatteryOptExecutor, DynamicDayPlan
 from custom_components.battery_opt.power_limit import PowerLimiter, PowerSample
@@ -1016,3 +1021,184 @@ def test_a_repeated_autumn_hour_is_told_apart() -> None:
     first = datetime(2026, 10, 25, 1, 30, tzinfo=TZ_PORTUGAL)
     assert quarter_index(first) == 6
     assert quarter_index(first.replace(fold=1)) == 10
+
+
+def _unit(n: int) -> MarstekEntities:
+    return MarstekEntities(
+        mode_select=f"select.m{n}_mode",
+        charge_power_number=f"number.m{n}_charge_power",
+        rs485_switch=f"switch.m{n}_rs485",
+        work_mode_select=f"select.m{n}_work_mode",
+    )
+
+
+def test_a_fleet_replays_every_unit_after_one_fails() -> None:
+    """
+    The unit that did enter CHARGE must get the replay's new setpoint.
+
+    Otherwise it keeps the old one while the loop is told the new total.
+    """
+    hass = _hass()
+    fleet = FleetDriver(
+        [MarstekDriver(hass, _unit(1)), MarstekDriver(hass, _unit(2))],
+        [5.0, 5.0],
+        unit_max_w=2500.0,
+    )
+    entry_w = [2500.0]
+    told: list[float] = []
+    executor = BatteryOptExecutor(
+        driver=fleet,
+        get_params=lambda: PARAMS,
+        get_charge_entry_w=lambda: entry_w[0],
+        on_charge_entry=told.append,
+    )
+    send = hass.services.async_call
+    failing = ["select.m2_mode"]
+
+    async def flaky(domain: str, service: str, data: dict, *, blocking: bool) -> None:
+        if data["entity_id"] in failing:
+            msg = "modbus write failed"
+            raise RuntimeError(msg)
+        await send(domain, service, data, blocking=blocking)
+
+    hass.services.async_call = flaky
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 0, 0)))
+    assert executor.status.startswith("transient")
+    failing.clear()
+    entry_w[0] = 1800.0  # the house load rose meanwhile
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 0, 15)))
+    assert executor.status == "ok"
+    setpoints = {
+        data["entity_id"]: data["value"]
+        for _domain, _service, data in hass.services.calls
+        if "charge_power" in data["entity_id"]
+    }
+    assert told == [1800.0]
+    assert sum(setpoints.values()) == 1800.0
+
+
+class _SlowDriver(FakeDriver):
+    """Each write takes a few turns of the loop, like a real Modbus write."""
+
+    setpoint: float | None = None
+
+    async def set_state(
+        self,
+        state: str,
+        *,
+        charge_power_w: float | None = None,
+        target_soc_pct: float | None = None,
+    ) -> None:
+        """Record the transition, slowly, as the real sequence does."""
+        for _ in range(5):
+            await asyncio.sleep(0)
+        if state == "charge":
+            self.setpoint = charge_power_w
+        await super().set_state(
+            state, charge_power_w=charge_power_w, target_soc_pct=target_soc_pct
+        )
+        for _ in range(5):  # the SoC target and the mode are still to go
+            await asyncio.sleep(0)
+
+    async def set_charge_power(self, watts: float) -> None:
+        """Record the setpoint that now holds."""
+        self.setpoint = watts
+        await super().set_charge_power(watts)
+
+
+def test_the_loop_stays_out_while_the_limiter_takes_the_charge_over() -> None:
+    """
+    ADR-0013: once the limiter decides, the setpoint is its own.
+
+    The handover takes seconds of writes. A meter event in the middle
+    must not let the charge loop write its own, higher value last.
+    """
+    driver = _SlowDriver()
+    clock = [1000.0]
+    inputs = [(4400.0, 1400.0)]  # a 3 kW house, charging at 1400 W
+    holder: dict[str, ChargePowerLoop] = {}
+    executor = BatteryOptExecutor(
+        driver=driver,
+        get_params=lambda: PARAMS,
+        get_charge_entry_w=lambda: holder["loop"].entry_setpoint_w(clock[0]),
+        on_charge_entry=lambda watts: holder["loop"].mark_written(watts, clock[0]),
+    )
+    loop = ChargePowerLoop(
+        driver,
+        get_inputs=lambda: (*inputs[0], 0.0),
+        is_charging=lambda: (  # as wired in __init__.py
+            executor.actuation_enabled
+            and executor.last_action == "charge"
+            and not executor.limit_charging
+        ),
+        clock=lambda: clock[0],
+    )
+    holder["loop"] = loop
+    limiter = PowerLimiter(lambda: clock[0], p_max_w=2500.0)
+    limiter.limit_w = 3000.0
+    executor.power_limiter = limiter
+    now = datetime(2026, 1, 15, 0, 0)
+
+    async def scenario() -> None:
+        await loop.on_update(clock[0])
+        await executor.tick(now)
+        assert driver.setpoint == 1400.0
+        clock[0] += 70  # the house eases to 1 kW
+        inputs[0] = (2400.0, 1400.0)
+        limiter.observe(PowerSample(2400.0, 1400.0, clock[0], clock[0]))
+        limiter.enabled = True
+        tick = asyncio.ensure_future(executor.tick(now))
+        for _ in range(17):  # the handover is on the wire
+            await asyncio.sleep(0)
+        await loop.on_update(clock[0])
+        await tick
+
+    asyncio.run(scenario())
+    assert driver.setpoint == 2000.0  # 3000 W limit less the 1 kW house
+
+
+def test_a_newer_dynamic_plan_replaces_the_one_in_use() -> None:
+    """The coordinator re-solves through the day: actuate what it publishes."""
+
+    def payload(discharge_at: int) -> DynamicDayPlan:
+        base = _dynamic_payload(date(2026, 1, 15))
+        discharge = [0.0] * 96
+        discharge[discharge_at] = 500.0
+        plan = Plan(charge_w=base.plan.charge_w, discharge_w=tuple(discharge))
+        return dataclasses.replace(base, plan=plan)
+
+    published = [payload(52)]  # discharge at 13:00
+    executor = BatteryOptExecutor(
+        driver=FakeDriver(),
+        get_params=lambda: PARAMS,
+        get_dynamic_plan=lambda: published[0],
+        dynamic_enabled=True,
+    )
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 12, 45)))
+    published[0] = payload(53)  # a refresh moves it to 13:15
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 13, 0)))
+    assert executor.plan is published[0].plan
+    assert executor.last_action == "hold"
+
+
+def test_the_backstop_target_is_the_end_of_the_charge_window() -> None:
+    """
+    The battery has no watchdog: register 42011 is what stops a charge.
+
+    One hour at 2000 W from the 27% floor: 2 kWh into the cells less the
+    one-way loss, rounded up to a whole percent, plus the 2% margin.
+    Anything higher lets a charge that lost its controller run on.
+    """
+    day = date(2026, 1, 15)
+    driver = FakeDriver()
+    executor = BatteryOptExecutor(
+        driver=driver,
+        get_params=lambda: PARAMS,
+        dynamic_enabled=True,
+        get_dynamic_plan=lambda: _dynamic_payload(day),
+    )
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 0, 0)))
+    end_kwh = PARAMS.cap_min_kwh + 2.0 * PARAMS.eta_one_way
+    expected = math.ceil(end_kwh / PARAMS.cap_usable_kwh * 100) + 2.0
+    assert 60.0 < expected < 75.0
+    assert driver.calls == [("set_state", ("charge", 2000.0, expected))]

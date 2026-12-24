@@ -124,12 +124,19 @@ def _wire_actuation(  # noqa: PLR0913 - one wiring point, many collaborators
     units: list[BatteryUnit],
 ) -> tuple[BatteryOptExecutor, ChargePowerLoop | None]:
     """Build the executor and, when its sensors exist, the charge loop."""
+    from datetime import timedelta  # noqa: PLC0415
+
     from homeassistant.helpers.event import (  # noqa: PLC0415
         async_track_state_change_event,
+        async_track_time_interval,
     )
     from homeassistant.util import dt as dt_util  # noqa: PLC0415
 
-    from .charge_loop import CHARGE_FALLBACK_W, ChargePowerLoop  # noqa: PLC0415
+    from .charge_loop import (  # noqa: PLC0415
+        CHARGE_FALLBACK_W,
+        METER_TIMEOUT_S,
+        ChargePowerLoop,
+    )
     from .executor import BatteryOptExecutor  # noqa: PLC0415
 
     def _notify(message: str) -> None:
@@ -188,6 +195,13 @@ def _wire_actuation(  # noqa: PLR0913 - one wiring point, many collaborators
     if not (grid_power_id and all(battery_power_ids)):
         return executor, None
 
+    def _grid_import_w() -> float | None:
+        # A meter that stopped reporting still shows its last value:
+        # past the timeout it counts as lost, like an unavailable one.
+        if _read_age_s(hass, grid_power_id) > METER_TIMEOUT_S:
+            return None
+        return _read_power_w(hass, grid_power_id)
+
     def _power_inputs() -> tuple[float | None, float | None, float]:
         # The battery sensors follow the HA battery convention
         # (positive = discharging, owner 2026-08-11); the loop's
@@ -196,10 +210,10 @@ def _wire_actuation(  # noqa: PLR0913 - one wiring point, many collaborators
         for battery_power_id in battery_power_ids:
             battery_w = _read_power_w(hass, battery_power_id)
             if battery_w is None:
-                return (_read_power_w(hass, grid_power_id), None, 0.0)
+                return (_grid_import_w(), None, 0.0)
             total_w += battery_w
         age_s = max(_read_age_s(hass, i) for i in battery_power_ids)
-        return (_read_power_w(hass, grid_power_id), -total_w, age_s)
+        return (_grid_import_w(), -total_w, age_s)
 
     async def _replay() -> None:
         await executor.tick(dt_util.now())
@@ -225,6 +239,10 @@ def _wire_actuation(  # noqa: PLR0913 - one wiring point, many collaborators
 
     entry.async_on_unload(
         async_track_state_change_event(hass, [grid_power_id], _on_power_update)
+    )
+    # A dead meter sends no events: the timer is what notices.
+    entry.async_on_unload(
+        async_track_time_interval(hass, _on_power_update, timedelta(seconds=10))
     )
     return executor, charge_loop
 
@@ -503,7 +521,9 @@ async def _start_actuation(
     power_limiter: PowerLimiter | None,
 ) -> None:
     """Run the plan every quarter-hour; resume a charge a reload stopped."""
+    from homeassistant.core import CoreState  # noqa: PLC0415
     from homeassistant.helpers.event import async_track_time_change  # noqa: PLC0415
+    from homeassistant.helpers.start import async_at_started  # noqa: PLC0415
     from homeassistant.util import dt as dt_util  # noqa: PLC0415
 
     async def _on_quarter_hour(now: datetime) -> None:
@@ -514,13 +534,22 @@ async def _start_actuation(
             hass, _on_quarter_hour, minute=[0, 15, 30, 45], second=0
         )
     )
+
+    async def _resume(_hass: HomeAssistant | None = None) -> None:
+        # The power limiter resumes on its own timer.
+        if power_limiter is None or not power_limiter.enabled:
+            await executor.tick(dt_util.now())
+
     # Any saved option reloads the entry: resume now, not at the next
-    # quarter. The power limiter resumes on its own timer.
+    # quarter.
     paused: set[str] = hass.data.get(_PAUSED_CHARGES, set())
     if entry.entry_id in paused:
         paused.discard(entry.entry_id)
-        if power_limiter is None or not power_limiter.enabled:
-            await executor.tick(dt_util.now())
+        await _resume()
+    elif hass.state is not CoreState.running:
+        # A restart may have left a charge running, and the battery has
+        # no watchdog: take it back once its entities have loaded.
+        entry.async_on_unload(async_at_started(hass, _resume))
 
 
 async def _async_options_updated(
