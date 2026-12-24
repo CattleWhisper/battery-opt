@@ -421,3 +421,15 @@ def test_entities_still_loading_are_not_counted_as_failures() -> None:
         with pytest.raises(DriverError) as caught:
             asyncio.run(driver.set_state("hold"))
         assert not isinstance(caught.value, DriverUnavailableError)
+
+
+def test_stop_charge_tries_twice() -> None:
+    """One lost write must not leave the battery charging for good."""
+    hass = _hass()
+    driver = MarstekDriver(hass, ENTITIES)
+    asyncio.run(driver.set_state("charge", charge_power_w=500.0))
+    hass.services.calls.clear()
+    hass.services.fail_next = 1
+    assert asyncio.run(driver.stop_charge()) is True
+    assert len(hass.services.calls) == 1
+    assert asyncio.run(driver.stop_charge()) is False

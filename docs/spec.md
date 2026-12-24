@@ -451,6 +451,13 @@ the backstop is written on every CHARGE entry. Dead during HOLD → the
 battery stays in the commanded external-control stop, doing nothing —
 HOLD survives.
 
+**Unloading the entry (2026-12-24):** disabling, deleting or reloading
+the integration ends a running CHARGE (`force_mode` = standby, tried
+twice, notification if it fails) and leaves HOLD and DISCHARGE alone. A
+reload resumes the charge at once. With the manual override on, nothing
+is written. A Home Assistant shutdown or restart does not unload
+entries: the 42011 backstop still covers it.
+
 **On-device verification checklist** (run before enabling actuation, and
 **re-run after every firmware OTA** — the watchdog and mode-flip semantics
 are undocumented firmware behaviour):

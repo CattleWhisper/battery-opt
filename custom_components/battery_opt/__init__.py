@@ -83,6 +83,9 @@ _PRICE_FETCH_TIMES: tuple[tuple[int, int], ...] = (
 # tracker's own 00:00:00 day roll.
 _MIDNIGHT_REFRESH = (0, 0, 30)
 
+# hass.data key: entries whose charge the unload stopped.
+_PAUSED_CHARGES = "battery_opt_paused_charges"
+
 
 @dataclass
 class BatteryOptRuntime:
@@ -489,17 +492,35 @@ async def async_setup_entry(
     )
 
     if executor is not None:
-        actuator = executor
-
-        async def _on_quarter_hour(now: datetime) -> None:
-            await actuator.tick(dt_util.as_local(now))
-
-        entry.async_on_unload(
-            async_track_time_change(
-                hass, _on_quarter_hour, minute=[0, 15, 30, 45], second=0
-            )
-        )
+        await _start_actuation(hass, entry, executor, power_limiter)
     return True
+
+
+async def _start_actuation(
+    hass: HomeAssistant,
+    entry: BatteryOptConfigEntry,
+    executor: BatteryOptExecutor,
+    power_limiter: PowerLimiter | None,
+) -> None:
+    """Run the plan every quarter-hour; resume a charge a reload stopped."""
+    from homeassistant.helpers.event import async_track_time_change  # noqa: PLC0415
+    from homeassistant.util import dt as dt_util  # noqa: PLC0415
+
+    async def _on_quarter_hour(now: datetime) -> None:
+        await executor.tick(dt_util.as_local(now))
+
+    entry.async_on_unload(
+        async_track_time_change(
+            hass, _on_quarter_hour, minute=[0, 15, 30, 45], second=0
+        )
+    )
+    # Any saved option reloads the entry: resume now, not at the next
+    # quarter. The power limiter resumes on its own timer.
+    paused: set[str] = hass.data.get(_PAUSED_CHARGES, set())
+    if entry.entry_id in paused:
+        paused.discard(entry.entry_id)
+        if power_limiter is None or not power_limiter.enabled:
+            await executor.tick(dt_util.now())
 
 
 async def _async_options_updated(
@@ -514,5 +535,10 @@ async def async_unload_entry(
     hass: HomeAssistant,
     entry: BatteryOptConfigEntry,
 ) -> bool:
-    """Unload the entry's platforms; the timer dies with the entry."""
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    """Unload the platforms and stop a running charge."""
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
+    executor = entry.runtime_data.executor
+    if executor is not None and await executor.async_stop():
+        hass.data.setdefault(_PAUSED_CHARGES, set()).add(entry.entry_id)
+    return True

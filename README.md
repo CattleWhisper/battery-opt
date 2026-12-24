@@ -68,6 +68,10 @@ empty and nothing changes; a stale, unreadable or out-of-range
 reading falls back to the model too. Everything is editable later — house-level fields through Configure, each battery
 through its sub-entry; the entry reloads on save.
 
+Disabling or deleting the integration stops a running charge (unless
+the manual override is on). Restarting Home Assistant does not: the
+charge goes on to its target and the plan takes over again.
+
 **Dynamic actuation (Task 12).** The capped-greedy plan always runs
 as an advisory dry-run (`sensor.battery_opt_plan`'s `schedule`,
 `sensor.battery_opt_vs_static`). Whether the executor *actuates* it

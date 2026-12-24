@@ -220,6 +220,7 @@ class BatteryOptExecutor:
         self._limit_command_w: float | None = None
         # Ticks also come from meter events now, so they can overlap.
         self._tick_lock = asyncio.Lock()
+        self._stopped = False
 
     def add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
         """Register a state-change callback; returns the remover."""
@@ -532,7 +533,30 @@ class BatteryOptExecutor:
     async def tick(self, now: datetime) -> None:
         """Validate, then apply the current interval's battery state."""
         async with self._tick_lock:
-            await self._tick(now)
+            if not self._stopped:
+                await self._tick(now)
+
+    async def async_stop(self) -> bool:
+        """
+        End a running charge and send nothing more (the entry unloads).
+
+        The battery has no watchdog: left alone it would charge on to
+        its target with nobody matching the power to the house load.
+        Any other state is safe to leave. True if it was charging.
+        """
+        async with self._tick_lock:
+            self._stopped = True
+            self.last_action = "hold"  # silences the charge loop
+            if not self.actuation_enabled:
+                return False  # the owner drives the battery
+            try:
+                return await self._driver.stop_charge()
+            except DriverError as err:
+                self._notify(
+                    "battery_opt was unloaded but could not stop the charge "
+                    f"({err}); the battery may still be charging, check it"
+                )
+                return True
 
     async def _tick(self, now: datetime) -> None:
         plan, plan_params = self._ensure_plan(now)

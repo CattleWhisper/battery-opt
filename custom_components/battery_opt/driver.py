@@ -138,6 +138,10 @@ class BatteryDriver(ABC):
     def invalidate(self) -> None:  # noqa: B027 - optional hook
         """Forget what was commanded: someone else may drive the battery."""
 
+    async def stop_charge(self) -> bool:
+        """End a running charge; False when there was none to end."""
+        return False
+
     @abstractmethod
     async def write_soc_cutoffs(self, floor_pct: float, ceiling_pct: float) -> bool:
         """
@@ -272,6 +276,24 @@ class MarstekDriver(BatteryDriver):
                 },
             )
         self._state = state
+
+    async def stop_charge(self) -> bool:
+        """
+        End a running charge; False when there was none to end.
+
+        Before the first order after a restart only the battery's own
+        mode tells. Tried twice: nobody retries once the entry is gone.
+        """
+        mode = self._hass.states.get(self._entities.mode_select)
+        reads_charge = mode is not None and mode.state == FORCE_CHARGE
+        if self._state != "charge" and not (self._state is None and reads_charge):
+            return False
+        try:
+            await self._force_mode(FORCE_STANDBY)
+        except DriverError:
+            await self._force_mode(FORCE_STANDBY)
+        self._state = "hold"
+        return True
 
     async def _write_charge_to_soc(self, target_soc_pct: float | None) -> None:
         # Backstop against the integration dying mid-window; gated on
@@ -489,6 +511,18 @@ class FleetDriver(BatteryDriver):
             except DriverError as err:
                 errors.append(err)
         self._raise_worst(errors)
+
+    async def stop_charge(self) -> bool:
+        """Stop every unit that charges, whatever happens to the others."""
+        stopped = False
+        errors: list[DriverError] = []
+        for unit in self._units:
+            try:
+                stopped = await unit.stop_charge() or stopped
+            except DriverError as err:
+                errors.append(err)
+        self._raise_worst(errors)
+        return stopped
 
     async def set_charge_power(self, watts: float) -> None:
         """Split the total setpoint in capacity-proportional shares."""

@@ -9,6 +9,7 @@ or callback left unconnected in `__init__.py` fails here.
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -320,3 +321,109 @@ async def test_the_plan_wear_limits_the_cycling(
 def test_the_default_reserve_floor() -> None:
     """27% is the documented invariant; lowering it is an ask-first item."""
     assert DEFAULT_RESERVE_FLOOR_PCT == 27.0
+
+
+async def _charging(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, *batteries: dict[str, Any]
+) -> tuple[MockConfigEntry, Services]:
+    """Load an entry and start its night charge."""
+    entry, services = await _setup(hass, freezer, "00:05", *batteries)
+    await _at(hass, freezer, CHARGE_AT)
+    assert services.values("select.m1_mode") == ["charge"]
+    services.calls.clear()
+    return entry, services
+
+
+async def test_unloading_stops_the_charge(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Nothing else would: the battery has no watchdog."""
+    entry, services = await _charging(hass, freezer, _battery(1), _battery(2))
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    # HA does not keep the batteries in a fixed order.
+    assert sorted(services.calls) == [
+        ("select.m1_mode", "standby"),
+        ("select.m2_mode", "standby"),
+    ]
+    hass.states.async_set("sensor.grid_power", "2600")
+    await _at(hass, freezer, "00:30")
+    assert len(services.calls) == 2
+
+
+async def test_a_late_tick_does_not_restart_the_charge(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """The timers are only removed after the charge has stopped."""
+    entry, services = await _charging(hass, freezer)
+    runtime = entry.runtime_data
+    services.slow = True
+    late = hass.async_create_task(hass.config_entries.async_unload(entry.entry_id))
+    await asyncio.sleep(0)
+    # Both have something new to write: the ponta, and a house at 5 kW.
+    ponta = datetime.fromisoformat(f"{DAY}T{PONTA_AT}:00+00:00")
+    await runtime.executor.tick(ponta)
+    assert await late
+    await runtime.executor.tick(ponta)
+    hass.states.async_set("sensor.grid_power", "5000")
+    await runtime.charge_loop.on_update(time.monotonic() + 60)
+    assert services.calls == [("select.m1_mode", "standby")]
+
+
+async def test_a_reload_resumes_the_charge_at_once(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Saving an option must not cost up to a quarter-hour of charge."""
+    entry, services = await _charging(hass, freezer)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert services.values("select.m1_mode") == ["standby", "charge"]
+
+
+@pytest.mark.parametrize("at", [PONTA_AT, HOLD_AT])
+async def test_unloading_leaves_a_battery_that_is_not_charging(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, at: str
+) -> None:
+    """Anti-feed keeps serving the house by itself."""
+    entry, services = await _setup(hass, freezer, "09:50")
+    await _at(hass, freezer, at)
+    services.calls.clear()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert services.calls == []
+
+
+async def test_unloading_leaves_the_owners_own_charge(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """With the manual override the battery is not ours to stop."""
+    entry, services = await _charging(hass, freezer)
+    entry.runtime_data.executor.actuation_enabled = False
+    hass.states.async_set("select.m1_mode", "charge")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert services.calls == []
+
+
+async def test_unloading_stops_a_charge_left_by_a_restart(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Before the first tick only the battery itself knows it charges."""
+    entry, services = await _setup(hass, freezer, "00:05")
+    hass.states.async_set("select.m1_mode", "charge")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert services.calls == [("select.m1_mode", "standby")]
+
+
+@pytest.mark.parametrize(("lost", "other"), [(1, 2), (2, 1)])
+async def test_a_charge_that_cannot_be_stopped_is_reported(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, lost: int, other: int
+) -> None:
+    """The other battery still stops, and the unload is not blocked."""
+    entry, services = await _charging(hass, freezer, _battery(1), _battery(2))
+    notes = async_mock_service(hass, "persistent_notification", "create")
+    hass.states.async_set(f"select.m{lost}_mode", "unavailable")
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert services.calls == [(f"select.m{other}_mode", "standby")]
+    assert len(notes) == 1
+    assert "still be charging" in notes[0].data["message"]
