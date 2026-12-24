@@ -19,14 +19,17 @@ from datetime import date, datetime
 
 import pytest
 
+from custom_components.battery_opt.core.calendar import TZ_PORTUGAL, quarter_index
 from custom_components.battery_opt.core.plan import BatteryParams, Plan
 from custom_components.battery_opt.driver import (
     DriverError,
     DriverUnavailableError,
     FakeDriver,
+    MarstekDriver,
 )
 from custom_components.battery_opt.executor import BatteryOptExecutor, DynamicDayPlan
 from custom_components.battery_opt.power_limit import PowerLimiter, PowerSample
+from tests.test_driver import ENTITIES, _hass
 
 PARAMS = BatteryParams()
 
@@ -904,3 +907,91 @@ def test_actuation_off_keeps_the_limiter_from_writing() -> None:
     _see(limiter, clock, 4300.0)
     asyncio.run(executor.tick(HOLD_AT))
     assert driver.calls == []
+
+
+# --- the switch, day lengths and reported failures --------------------
+
+
+@pytest.mark.parametrize("tick_while_off", [True, False])
+def test_reenabling_replays_through_the_real_driver(tick_while_off: bool) -> None:  # noqa: FBT001
+    """FakeDriver records repeats; the real one skips them unless told."""
+    hass = _hass()
+    executor = _executor(MarstekDriver(hass, ENTITIES))
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 13, 0)))
+    first = list(hass.services.calls)
+    hass.services.calls.clear()
+    executor.actuation_enabled = False
+    if tick_while_off:
+        asyncio.run(executor.tick(datetime(2026, 1, 15, 13, 15)))
+    assert hass.services.calls == []
+    executor.actuation_enabled = True
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 13, 30)))
+    assert hass.services.calls == first
+
+
+def test_a_reported_write_failure_turns_healthy_off_until_a_replay() -> None:
+    """The charge loop's failures count like the executor's own."""
+    driver = FakeDriver()
+    notes: list[str] = []
+    executor = _executor(driver, notifications=notes)
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 0, 0)))
+    executor.report_unavailable(DriverUnavailableError("3 failures"))
+    assert executor.healthy is False
+    assert len(notes) == 1
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 0, 15)))
+    assert executor.healthy is True
+    assert len(driver.calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("day", "n", "clock", "index"),
+    [
+        (date(2026, 3, 29), 92, "00:45", 3),
+        (date(2026, 3, 29), 92, "02:00", 4),
+        (date(2026, 3, 29), 92, "23:45", 91),
+        (date(2026, 10, 25), 100, "00:45", 3),
+        (date(2026, 10, 25), 100, "02:00", 12),
+        (date(2026, 10, 25), 100, "23:45", 99),
+        (date(2026, 1, 15), 96, "23:45", 95),
+    ],
+)
+def test_the_tick_reads_the_plan_by_elapsed_quarters(
+    day: date, n: int, clock: str, index: int
+) -> None:
+    """A switch day has 92 or 100 quarters, and the plan has them all."""
+    charge = [0.0] * n
+    charge[index] = 1000.0
+    published = DynamicDayPlan(
+        day=day,
+        plan=Plan(charge_w=tuple(charge), discharge_w=(0.0,) * n),
+        params=PARAMS,
+        load_w=(1040.0,) * n,
+        solar_w=(0.0,) * n,
+    )
+    executor = BatteryOptExecutor(
+        driver=FakeDriver(),
+        get_params=lambda: PARAMS,
+        get_dynamic_plan=lambda: published,
+        dynamic_enabled=True,
+    )
+    now = datetime.fromisoformat(f"{day}T{clock}")
+    asyncio.run(executor.tick(now))
+    assert executor.last_action == "charge"
+    assert executor.current_action(now) == "charge"
+
+
+@pytest.mark.parametrize("day", [date(2026, 3, 29), date(2026, 10, 25)])
+@pytest.mark.parametrize("ups", [True, False])
+def test_offline_plans_cover_the_whole_switch_day(day: date, ups: bool) -> None:  # noqa: FBT001
+    """No prices published: the plans built here have the right length."""
+    executor = _ups_executor(FakeDriver(), ups=[ups])
+    asyncio.run(executor.tick(datetime(day.year, day.month, day.day, 23, 45)))
+    assert executor.healthy is True
+    assert len(executor.plan) == (92 if day.month == 3 else 100)
+
+
+def test_a_repeated_autumn_hour_is_told_apart() -> None:
+    """01:30 happens twice; the timestamps carry which one it is."""
+    first = datetime(2026, 10, 25, 1, 30, tzinfo=TZ_PORTUGAL)
+    assert quarter_index(first) == 6
+    assert quarter_index(first.replace(fold=1)) == 10

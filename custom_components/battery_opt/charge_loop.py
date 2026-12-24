@@ -16,8 +16,12 @@ HA-free like the executor and driver: the meter-event wiring lives in
 the integration __init__, time is injected (monotonic seconds), and
 tests drive `on_update()` directly. Failure policy: setpoint writes
 share the driver's three-strike counter (a failing Modbus is a real
-health signal), but the loop swallows the exceptions — the executor's
-own next tick is where unavailability latches health off.
+health signal). The loop never raises: repeated failures go to
+`on_unavailable`, which latches the executor's health off.
+
+The battery sensor lags the meter by up to its polling period, so the
+load comes from `HouseLoad`, not from the plain difference: after a
+cut, that difference would read as new headroom and breach the ceiling.
 
 Fail safe (spec §8): either sensor unavailable → fall back to the
 conservative static 2000 W (the value proven safe under the old
@@ -29,10 +33,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .driver import DriverError
+from .driver import DriverError, DriverUnavailableError
+from .house_load import HouseLoad
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from .driver import BatteryDriver
 
@@ -65,29 +70,42 @@ def charge_setpoint_w(
 class ChargePowerLoop:
     """Drives the charge setpoint from grid-import measurements."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - one wiring surface, keyword hooks
         self,
         driver: BatteryDriver,
-        get_inputs: Callable[[], tuple[float | None, float | None]],
+        get_inputs: Callable[[], tuple[float | None, float | None, float]],
         is_charging: Callable[[], bool],
         *,
         p_max_w: float = P_DEVICE_MAX_W,
+        clock: Callable[[], float] | None = None,
+        on_unavailable: Callable[[DriverUnavailableError], None] | None = None,
+        on_recovered: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """
         Wire the driver and the measurement/state sources.
 
-        `get_inputs` returns (grid_import_w, battery_charge_w), either
-        None when its sensor is unavailable — for a fleet (ADR-0009)
-        battery_charge_w is the SUM over every unit. `is_charging`
-        reports whether the state machine is currently in CHARGE.
-        `p_max_w` is the fleet's total device ceiling (N x unit max);
-        the loop computes TOTALS only — the FleetDriver splits them in
-        capacity-proportional shares.
+        `get_inputs` returns (grid_import_w, battery_charge_w,
+        battery_age_s): a power is None when its sensor is unavailable,
+        and the age says how old the battery reading is — for a fleet
+        (ADR-0009) the SUM over every unit and the OLDEST reading.
+        `is_charging` reports whether the state machine is currently in
+        CHARGE. `p_max_w` is the fleet's total device ceiling (N x unit
+        max); the loop computes TOTALS only — the FleetDriver splits
+        them in capacity-proportional shares. `clock` (monotonic) times
+        the end of a write, which takes seconds. `on_unavailable` hears
+        of repeated write failures and `on_recovered` of the first
+        success after them.
         """
         self._driver = driver
         self._get_inputs = get_inputs
         self._is_charging = is_charging
         self._p_max_w = p_max_w
+        self._clock = clock
+        self._on_unavailable = on_unavailable
+        self._on_recovered = on_recovered
+        self._load = HouseLoad()
+        self._writing = False
+        self._unavailable = False
         self._last_written_w: float | None = None
         self._last_write_monotonic: float | None = None
         self.fallback = False
@@ -101,7 +119,7 @@ class ChargePowerLoop:
         """The last setpoint written this CHARGE window, if any."""
         return self._last_written_w
 
-    def entry_setpoint_w(self) -> float:
+    def entry_setpoint_w(self, now: float) -> float:
         """
         Return the setpoint the executor writes on CHARGE entry.
 
@@ -110,62 +128,79 @@ class ChargePowerLoop:
         it to the driver inside the transition sequence; `mark_written`
         must follow so the loop's deadband baseline matches reality.
         """
-        target = self._compute()
-        return CHARGE_FALLBACK_W if target is None else target
+        target = self._compute(now)
+        if target is None:
+            target = CHARGE_FALLBACK_W
+        self._load.mark_command(now, target)
+        return target
 
     def mark_written(self, watts: float, now: float) -> None:
-        """Record a setpoint someone else wrote (the CHARGE entry)."""
+        """Record a setpoint that has landed on the battery."""
         self._last_written_w = watts
         self._last_write_monotonic = now
+        self._load.mark_command(now, watts)
 
-    def _compute(self) -> float | None:
-        grid_import_w, battery_charge_w = self._get_inputs()
+    def _compute(self, now: float) -> float | None:
+        grid_import_w, battery_charge_w, battery_age_s = self._get_inputs()
         if grid_import_w is None or battery_charge_w is None:
             self.fallback = True
+            self._load.clear()
             return None
         self.fallback = False
-        return charge_setpoint_w(grid_import_w, battery_charge_w, p_max_w=self._p_max_w)
+        self._load.observe(now, grid_import_w, battery_charge_w, now - battery_age_s)
+        # The recent PEAK load: the setpoint falls at once and rises
+        # after a minute, and a lagging battery sensor cannot raise it.
+        return charge_setpoint_w(self._load.peak_w, 0.0, p_max_w=self._p_max_w)
+
+    def _due(self, target: float, now: float) -> bool:
+        """Whether `target` is worth a write now: deadband and rate limit."""
+        if self._last_written_w is None or self._last_write_monotonic is None:
+            return True
+        return (
+            abs(target - self._last_written_w) >= DEADBAND_W
+            and now - self._last_write_monotonic >= MIN_WRITE_INTERVAL_S
+        )
 
     async def on_update(self, now: float) -> None:
         """
         Recompute on a meter update; write when it matters.
 
-        `now` is monotonic seconds (injected for testability). Writes
-        are skipped outside CHARGE, inside the deadband, or before the
-        minimum interval since the last write has passed.
+        `now` is monotonic seconds (injected for testability). Every
+        update feeds the load estimate. Writes are skipped outside
+        CHARGE, under the manual override, while another write is still
+        running, inside the deadband, or before the minimum interval
+        since the last write has passed.
         """
-        if not self._is_charging():
-            # Next CHARGE entry starts from a fresh baseline.
+        target = self._compute(now)
+        if not self._is_charging() or not self.actuation_enabled:
+            # The next CHARGE entry, or re-enabling, starts from a
+            # fresh baseline and writes at once.
             self._last_written_w = None
             self._last_write_monotonic = None
             return
-        if not self.actuation_enabled:
-            # Manual override: the loop keeps computing (fallback flag
-            # stays live for the sensors) but never writes; the
-            # baseline clears so re-enabling writes fresh immediately.
-            self._compute()
-            self._last_written_w = None
-            self._last_write_monotonic = None
-            return
-        target = self._compute()
         if target is None:
             target = CHARGE_FALLBACK_W
-        if (
-            self._last_written_w is not None
-            and abs(target - self._last_written_w) < DEADBAND_W
-        ):
+        if self._writing or not self._due(target, now):
             return
-        if (
-            self._last_write_monotonic is not None
-            and now - self._last_write_monotonic < MIN_WRITE_INTERVAL_S
-        ):
-            return
+        self._writing = True
+        # Pending from the start: the battery follows before the write
+        # returns, and the meter shows it.
+        self._load.mark_command(now, target)
         try:
             await self._driver.set_charge_power(target)
-        except DriverError:
-            # Real Modbus trouble; the executor's next tick owns the
-            # health latch. The failed value is not recorded, so the
-            # next event retries.
+        except DriverUnavailableError as err:
+            self._unavailable = True
+            if self._on_unavailable is not None:
+                self._on_unavailable(err)
             return
-        self._last_written_w = target
-        self._last_write_monotonic = now
+        except DriverError:
+            # A single failure. The value is not recorded, so the next
+            # event retries.
+            return
+        finally:
+            self._writing = False
+        self.mark_written(target, now if self._clock is None else self._clock())
+        if self._unavailable:
+            self._unavailable = False
+            if self._on_recovered is not None:
+                await self._on_recovered()

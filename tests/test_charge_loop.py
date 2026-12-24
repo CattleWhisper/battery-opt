@@ -16,7 +16,11 @@ from custom_components.battery_opt.charge_loop import (
     ChargePowerLoop,
     charge_setpoint_w,
 )
-from custom_components.battery_opt.driver import DriverError, FakeDriver
+from custom_components.battery_opt.driver import (
+    DriverError,
+    DriverUnavailableError,
+    FakeDriver,
+)
 
 
 def test_control_law_uses_full_device_power_when_room_allows() -> None:
@@ -46,7 +50,7 @@ def _loop(
 ) -> ChargePowerLoop:
     return ChargePowerLoop(
         driver,
-        get_inputs=lambda: inputs["value"],
+        get_inputs=lambda: (*inputs["value"], inputs.get("age", 0.0)),
         is_charging=lambda: charging["value"],
     )
 
@@ -120,7 +124,7 @@ def test_entry_setpoint_feeds_the_charge_transition() -> None:
     driver = FakeDriver()
     inputs = {"value": (1040.0, 0.0)}
     loop = _loop(driver, inputs, {"value": True})
-    assert loop.entry_setpoint_w() == 2500.0
+    assert loop.entry_setpoint_w(now=100.0) == 2500.0
     loop.mark_written(2500.0, now=100.0)
     asyncio.run(loop.on_update(now=200.0))
     assert driver.calls == []  # already at the value the entry wrote
@@ -130,7 +134,7 @@ def test_entry_setpoint_falls_back_without_sensors() -> None:
     """No sensors yet: the entry uses the conservative static value."""
     driver = FakeDriver()
     loop = _loop(driver, {"value": (None, None)}, {"value": True})
-    assert loop.entry_setpoint_w() == 2000.0
+    assert loop.entry_setpoint_w(now=100.0) == 2000.0
     assert loop.fallback is True
 
 
@@ -200,3 +204,97 @@ def test_import_spike_mid_window_never_breaches_the_ceiling() -> None:
     house_load = 5100.0 - 2500.0
     assert new_setpoint + house_load <= 4400.0
     assert new_setpoint == pytest.approx(1800.0)
+
+
+def test_a_lagging_battery_sensor_never_raises_the_setpoint() -> None:
+    """After a cut the meter falls first; that is not new headroom."""
+    driver = FakeDriver()
+    inputs = {"value": (5500.0, 2500.0)}  # house 3000
+    loop = _loop(driver, inputs, {"value": True})
+    asyncio.run(loop.on_update(now=100.0))
+    assert driver.calls == [("set_charge_power", 1400.0)]
+    # The battery obeyed, but its sensor still says 2500 W.
+    for now, age in ((108.0, 10.0), (112.0, 14.0)):
+        inputs.update(value=(4400.0, 2500.0), age=age)
+        asyncio.run(loop.on_update(now=now))
+    assert driver.calls == [("set_charge_power", 1400.0)]
+
+
+def test_lag_never_breaches_the_contract_in_closed_loop() -> None:
+    """House steps with a 15 s sensor: over 4600 W only while reacting."""
+    for lag_s in (0, 5, 15, 30):
+        setpoint = [2000.0]
+
+        class Battery(FakeDriver):
+            async def set_charge_power(self, watts: float) -> None:
+                self.target[0] = watts
+
+            target = setpoint
+
+        inputs: dict = {"value": (3000.0, 0.0)}
+        loop = _loop(Battery(), inputs, {"value": True})
+        actual, seen, seen_at, over_s = 0.0, 0.0, 0, 0
+        for now in range(1200):
+            actual += max(-1000.0, min(1000.0, setpoint[0] - actual))
+            house = 3000.0 if now % 240 < 120 else 1000.0
+            if lag_s == 0 or now % lag_s == 0:
+                seen, seen_at = actual, now
+            if now % 4 == 0:
+                inputs.update(value=(house + actual, seen), age=float(now - seen_at))
+                asyncio.run(loop.on_update(float(now)))
+            over_s += house + actual > 4600.0
+        # Five upward steps, a few seconds each to notice and ramp down.
+        assert over_s <= 40, lag_s
+
+
+def test_events_during_a_slow_write_do_not_stack_up() -> None:
+    """A Modbus write takes seconds; meter events keep coming."""
+
+    class Slow(FakeDriver):
+        async def set_charge_power(self, watts: float) -> None:
+            await asyncio.sleep(0.01)
+            await super().set_charge_power(watts)
+
+    driver = Slow()
+    loop = _loop(driver, {"value": (1040.0, 0.0)}, {"value": True})
+
+    async def scenario() -> None:
+        await asyncio.gather(*(loop.on_update(100.0 + 6 * i) for i in range(4)))
+
+    asyncio.run(scenario())
+    assert len(driver.calls) == 1
+
+
+def test_repeated_write_failures_are_reported_and_so_is_recovery() -> None:
+    """Swallowed failures left `healthy` on while nothing was obeyed."""
+
+    class Failing(FakeDriver):
+        error: type[Exception] | None = DriverError
+
+        async def set_charge_power(self, watts: float) -> None:
+            if self.error is not None:
+                msg = "injected"
+                raise self.error(msg)
+            await super().set_charge_power(watts)
+
+    driver = Failing()
+    events: list[str] = []
+
+    async def recovered() -> None:
+        events.append("recovered")
+
+    loop = ChargePowerLoop(
+        driver,
+        get_inputs=lambda: (1040.0, 0.0, 0.0),
+        is_charging=lambda: True,
+        on_unavailable=lambda _err: events.append("unavailable"),
+        on_recovered=recovered,
+    )
+    asyncio.run(loop.on_update(100.0))
+    assert events == []  # one failure is only a hiccup
+    driver.error = DriverUnavailableError
+    asyncio.run(loop.on_update(110.0))
+    driver.error = None
+    asyncio.run(loop.on_update(120.0))
+    asyncio.run(loop.on_update(130.0))
+    assert events == ["unavailable", "recovered"]

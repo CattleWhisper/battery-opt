@@ -79,6 +79,13 @@ _OMIE_SERVICE_SCHEMA = vol.Schema(
 )
 
 
+@pytest.fixture(autouse=True)
+def _battery_entities(hass: HomeAssistant) -> None:
+    """Orders to an entity that does not exist count as failures."""
+    for entity_id in BATTERY_ENTITIES.values():
+        hass.states.async_set(entity_id, "unknown")
+
+
 def _register_core_omie_service(
     hass: HomeAssistant,
     days_available: int = 2,

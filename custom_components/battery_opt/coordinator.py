@@ -73,7 +73,7 @@ from .const import (
     SOC_SYNC_WINDOW_MINUTES,
     UPDATE_INTERVAL_MINUTES,
 )
-from .core.calendar import TZ_PORTUGAL
+from .core.calendar import quarter_index, quarters_in_day
 from .core.forecast import apply_intraday_correction, forecast_load, merge_day_samples
 from .core.optimiser import solve
 from .core.plan import (
@@ -91,10 +91,6 @@ from .load_history import LOOKBACK_DAYS, async_load_samples
 from .prices_source import day_series_from_service, fixed_day_series
 from .soc_sync import measured_soc_kwh, within_sync_window
 from .tariff_config import tariff_from_config
-
-# A normal day; DST-short/long days (92/100) are a fallback-only edge
-# case (no real prices to size the vector from) and are not material.
-_INTERVALS_PER_DAY = 96
 
 # HA core's OMIE integration exposes the day-ahead series through this
 # service (sensors carry only the current price).
@@ -401,7 +397,7 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         today = dt_util.now().date()
         series = await self._prices_for_day(today)
         prices = list(series.delivered_eur_kwh) if series is not None else None
-        n = len(prices) if prices is not None else _INTERVALS_PER_DAY
+        n = len(prices) if prices is not None else quarters_in_day(today)
         load = await self._forecast_load_vector(today, n)
         data.update(self._advisory_plan(params, prices, load))
         data["prices_eur_kwh"] = prices if data["prices_ok"] else None
@@ -1052,9 +1048,7 @@ def _quarter_index(now: datetime, length: int) -> int:
     Europe/Lisbon before reading hour/minute — reading it in whatever
     zone `hass.config.time_zone` happens to be (dt_util.now()'s zone)
     silently picks a different day's or a shifted quarter-hour's slot
-    whenever that isn't already Europe/Lisbon. Deliberately naive on
-    the two DST days (92/100 quarters): off by at most one hour there,
-    exact on every other day.
+    whenever that isn't already Europe/Lisbon. The same index the
+    executor uses, exact on the two DST days (92/100 quarters) too.
     """
-    lisbon_now = now.astimezone(TZ_PORTUGAL)
-    return min((lisbon_now.hour * 60 + lisbon_now.minute) // 15, length - 1)
+    return min(quarter_index(now), length - 1)

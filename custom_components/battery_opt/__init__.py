@@ -128,6 +128,7 @@ def _wire_actuation(  # noqa: PLR0913 - one wiring point, many collaborators
     from homeassistant.helpers.event import (  # noqa: PLC0415
         async_track_state_change_event,
     )
+    from homeassistant.util import dt as dt_util  # noqa: PLC0415
 
     from .charge_loop import CHARGE_FALLBACK_W, ChargePowerLoop  # noqa: PLC0415
     from .executor import BatteryOptExecutor  # noqa: PLC0415
@@ -148,7 +149,11 @@ def _wire_actuation(  # noqa: PLR0913 - one wiring point, many collaborators
 
     def _charge_entry_w() -> float:
         loop = loop_holder["loop"]
-        return CHARGE_FALLBACK_W if loop is None else loop.entry_setpoint_w()
+        return (
+            CHARGE_FALLBACK_W
+            if loop is None
+            else loop.entry_setpoint_w(time.monotonic())
+        )
 
     def _charge_entry_written(watts: float) -> None:
         loop = loop_holder["loop"]
@@ -184,7 +189,7 @@ def _wire_actuation(  # noqa: PLR0913 - one wiring point, many collaborators
     if not (grid_power_id and all(battery_power_ids)):
         return executor, None
 
-    def _power_inputs() -> tuple[float | None, float | None]:
+    def _power_inputs() -> tuple[float | None, float | None, float]:
         # The battery sensors follow the HA battery convention
         # (positive = discharging, owner 2026-08-11); the loop's
         # battery_charge_w is charge-positive, so negate the SUM here.
@@ -192,18 +197,27 @@ def _wire_actuation(  # noqa: PLR0913 - one wiring point, many collaborators
         for battery_power_id in battery_power_ids:
             battery_w = _read_power_w(hass, battery_power_id)
             if battery_w is None:
-                return (_read_power_w(hass, grid_power_id), None)
+                return (_read_power_w(hass, grid_power_id), None, 0.0)
             total_w += battery_w
-        return (_read_power_w(hass, grid_power_id), -total_w)
+        age_s = max(_read_age_s(hass, i) for i in battery_power_ids)
+        return (_read_power_w(hass, grid_power_id), -total_w, age_s)
+
+    async def _replay() -> None:
+        await executor.tick(dt_util.now())
 
     charge_loop = ChargePowerLoop(
         driver,
         get_inputs=_power_inputs,
         # ADR-0013: while the power limiter charges, it owns the setpoint.
         is_charging=lambda: (
-            executor.last_action == "charge" and not executor.limit_charging
+            executor.actuation_enabled
+            and executor.last_action == "charge"
+            and not executor.limit_charging
         ),
         p_max_w=DEVICE_MAX_CHARGE_W * len(units),
+        clock=time.monotonic,
+        on_unavailable=executor.report_unavailable,
+        on_recovered=_replay,
     )
     loop_holder["loop"] = charge_loop
 

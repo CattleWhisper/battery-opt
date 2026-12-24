@@ -356,6 +356,13 @@ cross-checking against community sources):
 - **DISCHARGE → HOLD:** `rs485_control_mode` on (42000) → `force_mode` =
   stop (42010=0).
 
+**Orders are confirmed (2026-12-24):** each service call waits for its
+outcome, up to 15 s, and an error, a timeout or a missing or unavailable
+entity counts toward the three strikes. Entities still loading during
+Home Assistant's startup are retried without a strike. Switching
+executor actuation off forgets what was commanded, so switching it on
+replays the full transition at the next tick.
+
 **Charge stop policy (decided 2026-08-07):** time-boxed — the plan says
 which quarters are CHARGE and the executor exits the state on schedule.
 Additionally write `charge_to_soc` (42011) = the window's planned end
@@ -373,7 +380,8 @@ machine is in CHARGE, a loop faster than the 15-minute executor owns
 the `set_charge_power` setpoint:
 
 ```
-other_load = measured_grid_import_w - battery_charge_w
+other_load = highest of the last 60 s of
+             measured_grid_import_w - battery_charge_w
 setpoint   = clamp(P_USABLE_W - other_load, 0, 2500)   # floor to 50 W
 ```
 

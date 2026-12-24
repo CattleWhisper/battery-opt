@@ -164,7 +164,10 @@ def validate_plan(
             )
         if discharge > params.p_discharge_max_w + _EPS:
             violations.append(f"C-2[{i}] discharge above P_DIS_MAX")
-        if charge > min(params.p_charge_max_w, params.p_usable_w - load_w[i]) + _EPS:
+        # Load alone above the ceiling leaves no room to charge; an idle
+        # quarter there is still valid.
+        headroom_w = max(0.0, params.p_usable_w - load_w[i])
+        if charge > min(params.p_charge_max_w, headroom_w) + _EPS:
             violations.append(f"C-3[{i}] charge {charge:.0f} above limit")
         if charge > _EPS and discharge > _EPS:
             violations.append(f"C-7[{i}] simultaneous charge and discharge")

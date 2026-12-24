@@ -33,6 +33,7 @@ DaySpans = tuple[tuple[int, int, Period], ...]
 CalendarTable = dict[Season, dict[DayClass, DaySpans]]
 
 TZ_PORTUGAL = ZoneInfo("Europe/Lisbon")
+_QUARTER = timedelta(minutes=15)
 
 _SATURDAY = 5
 _SUNDAY = 6
@@ -232,6 +233,31 @@ def interval_starts(day: date, n: int, interval_hours: float = 0.25) -> list[dat
         .replace(tzinfo=None)
         for i in range(n)
     ]
+
+
+def quarters_in_day(day: date) -> int:
+    """Quarter-hours in a Portuguese day: 96, or 92 / 100 on DST switches."""
+    midnight = datetime(day.year, day.month, day.day, tzinfo=TZ_PORTUGAL)
+    following = day + timedelta(days=1)
+    end = datetime(following.year, following.month, following.day, tzinfo=TZ_PORTUGAL)
+    return round((end.astimezone(UTC) - midnight.astimezone(UTC)) / _QUARTER)
+
+
+def quarter_index(now: datetime) -> int:
+    """
+    Index of the quarter containing `now` in its day's vectors.
+
+    Elapsed quarters since local midnight, matching `interval_starts`:
+    the wall clock would be an hour off after a DST switch. Naive means
+    Portugal legal time, as everywhere in this module.
+    """
+    local = (
+        now.replace(tzinfo=TZ_PORTUGAL)
+        if now.tzinfo is None
+        else now.astimezone(TZ_PORTUGAL)
+    )
+    midnight = datetime(local.year, local.month, local.day, tzinfo=TZ_PORTUGAL)
+    return (local.astimezone(UTC) - midnight.astimezone(UTC)) // _QUARTER
 
 
 def weekly_hours(

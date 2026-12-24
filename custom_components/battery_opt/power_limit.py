@@ -10,7 +10,7 @@ The controller only decides. The executor applies the decision, so one
 component owns every battery transition.
 
 One quantity drives both directions: the highest house load of the
-last `RELEASE_S` seconds. Support therefore rises at once and falls
+last minute (house_load.py). Support therefore rises at once and falls
 slowly, and charging falls at once and rises slowly.
 
 The cap's register may be flash-backed and wear out, so the cap moves
@@ -29,21 +29,16 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .const import DEFAULT_POWER_LIMIT_W
+from .house_load import HouseLoad
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from .driver import BatteryState
 
-RELEASE_S = 60.0
-# How long the battery takes to follow a command, before a reading of
-# its power can be trusted to include it.
-RAMP_S = 5.0
+# The meter's. A silent battery sensor is no fault by itself: it may
+# report only when its value changes (see house_load.py).
 SENSOR_TIMEOUT_S = 120.0
-# A battery sensor may report only when its value changes (template
-# sensors do), so silence is not a fault. This long after a command, an
-# unchanged reading is taken as the battery's real response.
-SETTLE_S = 30.0
 # How far a silent reading may sit outside what was commanded.
 _COMMAND_TOLERANCE_W = 100.0
 MIN_CHARGE_W = 100.0
@@ -89,10 +84,9 @@ class PowerLimiter:
         self.fallback = False
         self.support_w = 0.0
         self.shortfall_w = 0.0
-        self._loads: deque[tuple[float, float]] = deque()
+        self._load = HouseLoad()
         # Falling peaks of the last CAP_RELEASE_S, the highest first.
         self._cap_peaks: deque[tuple[float, float]] = deque()
-        self._commands: deque[tuple[float, float]] = deque()
         self._last_command: tuple[float, float] | None = None
 
     @property
@@ -103,12 +97,12 @@ class PowerLimiter:
     @property
     def house_load_w(self) -> float | None:
         """The recent peak house load the decisions are based on."""
-        return max((load for _, load in self._loads), default=None)
+        return self._load.peak_w
 
     def mark_command(self, net_charge_w: float) -> None:
         """Record what the battery was just told (charge-positive)."""
         self._last_command = (self._clock(), net_charge_w)
-        self._commands.append(self._last_command)
+        self._load.mark_command(*self._last_command)
 
     def observe(self, sample: PowerSample) -> None:
         """Take in a reading; missing or implausible sensors step aside."""
@@ -122,26 +116,19 @@ class PowerLimiter:
             self._lose_sensors()
             return
         self.fallback = False
-        settled_at = max(sample.battery_read_at, now - SETTLE_S) - RAMP_S
-        while self._commands and self._commands[0][0] <= settled_at:
-            self._commands.popleft()
-        # Commands the battery reading cannot reflect yet: take the load
-        # at its LOWER bound, or our own charging would count as house
-        # load. The trailing peak keeps support up in the meantime.
-        charge_w = max(
-            sample.battery_charge_w, *(watts for _, watts in self._commands), -math.inf
+        load_w = self._load.observe(
+            now,
+            sample.grid_import_w,
+            sample.battery_charge_w,
+            sample.battery_read_at,
         )
-        load_w = sample.grid_import_w - charge_w
-        self._loads.append((now, load_w))
-        while self._loads[0][0] < now - RELEASE_S:
-            self._loads.popleft()
         while self._cap_peaks and self._cap_peaks[-1][1] <= load_w:
             self._cap_peaks.pop()
         self._cap_peaks.append((now, load_w))
         while self._cap_peaks[0][0] < now - CAP_RELEASE_S:
             self._cap_peaks.popleft()
         self.support_w = max(0.0, -sample.battery_charge_w)
-        if not self._commands:
+        if self._load.settled:
             self.shortfall_w = max(0.0, sample.grid_import_w - self.limit_w)
 
     def _battery_ignores_command(self, sample: PowerSample, now: float) -> bool:
@@ -164,7 +151,7 @@ class PowerLimiter:
         return not low <= sample.battery_charge_w <= high
 
     def _lose_sensors(self) -> None:
-        self._loads.clear()
+        self._load.clear()
         self.support_w = 0.0
         self.shortfall_w = 0.0
         if not self.enabled:

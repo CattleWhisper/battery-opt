@@ -35,12 +35,15 @@ driver and its tests runnable without an HA install. Failure policy
 per Task 7: each failed call raises `DriverError`; the third
 consecutive failure raises `DriverUnavailableError`, which the
 executor maps to `healthy=off`. A successful call resets the counter.
+Every call waits for its outcome (`blocking`, 15 s at most): otherwise
+HA only logs the errors. A missing or unavailable entity is a failure.
 A failure mid-transition leaves the driver state unknown, so the next
 `set_state` replays the full sequence instead of the short path.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -68,6 +71,9 @@ WORK_MODE_ANTI_FEED = "anti_feed"
 _CHARGE_TO_SOC_MIN = 10.0
 _CHARGE_TO_SOC_MAX = 100.0
 
+# A write takes about 4 s on the owner's battery (2026-12-24).
+CALL_TIMEOUT_S = 15.0
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -77,6 +83,10 @@ class DriverError(Exception):
 
 class DriverUnavailableError(DriverError):
     """Three consecutive failures — the executor must go healthy=off."""
+
+
+class _StillLoadingError(DriverError):
+    """HA is starting and the entity is not there yet: retry, no strike."""
 
 
 @dataclass(frozen=True)
@@ -125,6 +135,9 @@ class BatteryDriver(ABC):
     async def set_discharge_limit(self, watts: float) -> None:
         """Cap what anti-feed may deliver (ADR-0013); never a setpoint."""
 
+    def invalidate(self) -> None:  # noqa: B027 - optional hook
+        """Forget what was commanded: someone else may drive the battery."""
+
     @abstractmethod
     async def write_soc_cutoffs(self, floor_pct: float, ceiling_pct: float) -> bool:
         """
@@ -153,7 +166,13 @@ class MarstekDriver(BatteryDriver):
         self._state: BatteryState | None = None
         self._discharge_limit_w: float | None = None
 
+    def invalidate(self) -> None:
+        """Forget what was commanded, so the next order is sent in full."""
+        self._state = None
+        self._discharge_limit_w = None
+
     def _record_failure(self, cause: BaseException) -> DriverError:
+        self._state = None  # whatever failed, the battery is unknown now
         self._failures += 1
         if self._failures >= MAX_CONSECUTIVE_FAILURES:
             return DriverUnavailableError(
@@ -163,10 +182,40 @@ class MarstekDriver(BatteryDriver):
 
     async def _call(self, domain: str, service: str, data: dict[str, Any]) -> None:
         try:
-            await self._hass.services.async_call(domain, service, data)
+            await self._send(domain, service, data)
+        except _StillLoadingError:
+            self._state = None
+            raise
         except Exception as err:  # any failure counts toward the limit
             raise self._record_failure(err) from err
         self._failures = 0
+
+    async def _send(self, domain: str, service: str, data: dict[str, Any]) -> None:
+        """
+        Call a service and wait for its real outcome.
+
+        Without `blocking` HA runs it in the background: errors are only
+        logged, and consecutive writes may land out of order. An entity
+        that is missing or unavailable is skipped by HA in silence, so
+        that is checked here.
+        """
+        entity_id = data["entity_id"]
+        state = self._hass.states.get(entity_id)
+        if state is None or state.state == "unavailable":
+            msg = f"{entity_id} is not available"
+            if not getattr(self._hass, "is_running", True):
+                raise _StillLoadingError(msg)
+            raise DriverError(msg)
+        # Shielded: cancelling a half-done Modbus write could upset the
+        # integration that owns the connection.
+        call = asyncio.ensure_future(
+            self._hass.services.async_call(domain, service, data, blocking=True)
+        )
+        try:
+            await asyncio.wait_for(asyncio.shield(call), CALL_TIMEOUT_S)
+        except TimeoutError as err:
+            msg = f"{domain}.{service} on {entity_id} timed out"
+            raise DriverError(msg) from err
 
     async def _external_control(self, *, engaged: bool) -> None:
         await self._call(
@@ -299,10 +348,8 @@ class MarstekDriver(BatteryDriver):
             except ValueError:
                 pass
             try:
-                await self._hass.services.async_call(
-                    "number",
-                    "set_value",
-                    {"entity_id": entity_id, "value": value},
+                await self._send(
+                    "number", "set_value", {"entity_id": entity_id, "value": value}
                 )
             except Exception:  # noqa: BLE001 - never fatal by contract
                 _LOGGER.warning(
@@ -399,6 +446,11 @@ class FleetDriver(BatteryDriver):
     def discharge_limit_writes(self) -> int:
         """The most written unit's count: wear is per battery."""
         return max(unit.discharge_limit_writes for unit in self._units)
+
+    def invalidate(self) -> None:
+        """Forget what every unit was told."""
+        for unit in self._units:
+            unit.invalidate()
 
     def _raise_worst(self, errors: list[DriverError]) -> None:
         if not errors:

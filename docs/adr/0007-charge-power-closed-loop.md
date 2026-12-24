@@ -81,5 +81,15 @@ limit. The loop runs only while the state machine is in CHARGE.
 - More frequent writes to the (volatile) charge-power register — no
   EEPROM concern, but the loop needs a deadband and a minimum write
   interval so it does not chatter on meter noise.
+- **Lagging battery sensor** (amended 2026-12-24). The battery reports
+  every 13-15 s and the meter every few seconds. After a cut, the plain
+  difference read the lag as new headroom: in simulation import passed
+  4600 W for up to 457 s in 20 minutes. `house_load.py`, shared with
+  ADR-0013, now takes the highest load of the last 60 s and ignores
+  readings that cannot reflect the last order: 4 s in the same runs, the
+  reaction to a real load step. The setpoint therefore rises up to a
+  minute after the load drops.
+- Repeated write failures of the loop turn `healthy` off, and the loop
+  writes nothing while executor actuation is off (2026-12-24).
 - The watchdog/keepalive analysis (ADR-0006) is unaffected: the loop
   only ever writes while external control is already engaged.

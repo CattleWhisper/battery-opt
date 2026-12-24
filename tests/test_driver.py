@@ -20,10 +20,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from custom_components.battery_opt import driver as driver_module
 from custom_components.battery_opt.driver import (
     DriverError,
     DriverUnavailableError,
     FakeDriver,
+    FleetDriver,
     MarstekDriver,
     MarstekEntities,
 )
@@ -54,30 +56,35 @@ class StubServices:
         self.calls: list[tuple[str, str, dict]] = []
         self.fail_next = 0
 
-    async def async_call(self, domain: str, service: str, data: dict) -> None:
+    async def async_call(
+        self, domain: str, service: str, data: dict, *, blocking: bool = False
+    ) -> None:
         """Record the call, or raise if a failure is scheduled."""
         if self.fail_next > 0:
             self.fail_next -= 1
+            if not blocking:  # like real HA: logged, never raised
+                return
             msg = "modbus write failed"
             raise RuntimeError(msg)
         self.calls.append((domain, service, data))
 
 
 class StubStates:
-    """Minimal hass.states with per-entity state strings."""
+    """Minimal hass.states: unlisted entities exist, with no value yet."""
 
-    def __init__(self, states: dict[str, str] | None = None) -> None:
+    def __init__(self, states: dict[str, str | None] | None = None) -> None:
         """Hold the state strings entities will report."""
         self.states = states or {}
 
     def get(self, entity_id: str) -> object | None:
         """Return a state-like object, or None when unavailable."""
-        if entity_id not in self.states:
+        state = self.states.get(entity_id, "unknown")
+        if state is None:
             return None
-        return SimpleNamespace(entity_id=entity_id, state=self.states[entity_id])
+        return SimpleNamespace(entity_id=entity_id, state=state)
 
 
-def _hass(states: dict[str, str] | None = None) -> SimpleNamespace:
+def _hass(states: dict[str, str | None] | None = None) -> SimpleNamespace:
     return SimpleNamespace(services=StubServices(), states=StubStates(states or {}))
 
 
@@ -344,3 +351,65 @@ def test_discharge_limit_without_the_entity_is_a_no_op() -> None:
     asyncio.run(driver.set_discharge_limit(1300.0))
     assert hass.services.calls == []
     assert driver.discharge_limit_writes == 0
+
+
+# --- failures the driver must see -------------------------------------
+
+
+@pytest.mark.parametrize("state", [None, "unavailable"])
+def test_a_missing_or_unavailable_entity_is_a_failure(state: str | None) -> None:
+    """HA only logs such a call: the order would be lost in silence."""
+    hass = _hass({"select.marstek_force_mode": state})
+    driver = MarstekDriver(hass, ENTITIES)
+    with pytest.raises(DriverError):
+        asyncio.run(driver.set_state("hold"))
+
+
+def test_a_call_that_never_answers_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hung write must not block every later order."""
+    monkeypatch.setattr(driver_module, "CALL_TIMEOUT_S", 0.01)
+    hass = _hass()
+
+    async def hang(*_args: object, **_kwargs: object) -> None:
+        await asyncio.sleep(60)
+
+    hass.services.async_call = hang
+    with pytest.raises(DriverError, match="timed out"):
+        asyncio.run(MarstekDriver(hass, ENTITIES).set_charge_power(500.0))
+
+
+def test_a_failed_setpoint_makes_the_next_state_replay() -> None:
+    """After a failure the battery's real state is unknown."""
+    hass = _hass()
+    driver = MarstekDriver(hass, ENTITIES)
+    asyncio.run(driver.set_state("charge", charge_power_w=1000.0))
+    hass.services.fail_next = 1
+    with pytest.raises(DriverError):
+        asyncio.run(driver.set_charge_power(500.0))
+    hass.services.calls.clear()
+    asyncio.run(driver.set_state("charge", charge_power_w=1000.0))
+    assert len(hass.services.calls) == 3
+
+
+def test_invalidate_replays_the_same_state() -> None:
+    """The owner may have driven the battery by hand meanwhile."""
+    hass = _hass({CAP: "2500"})
+    driver = FleetDriver([MarstekDriver(hass, ENTITIES_CAP)], [5.0], unit_max_w=2500.0)
+    asyncio.run(driver.set_state("hold"))
+    asyncio.run(driver.set_discharge_limit(1500.0))
+    hass.services.calls.clear()
+    driver.invalidate()
+    asyncio.run(driver.set_state("hold"))
+    asyncio.run(driver.set_discharge_limit(1500.0))
+    assert len(hass.services.calls) == 3
+
+
+def test_entities_still_loading_are_not_counted_as_failures() -> None:
+    """At startup the battery's integration may load after this one."""
+    hass = _hass({"select.marstek_force_mode": None})
+    hass.is_running = False
+    driver = MarstekDriver(hass, ENTITIES)
+    for _ in range(5):
+        with pytest.raises(DriverError) as caught:
+            asyncio.run(driver.set_state("hold"))
+        assert not isinstance(caught.value, DriverUnavailableError)

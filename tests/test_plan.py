@@ -236,3 +236,13 @@ def test_soc_trajectory_defaults_to_flow_only() -> None:
     params = BatteryParams(soc_start_kwh=4.0, self_discharge_w=19.0)
     hold = Plan(charge_w=(0.0,) * 96, discharge_w=(0.0,) * 96)
     assert soc_trajectory(hold, params) == [4.0] * 97
+
+
+def test_load_above_the_ceiling_only_rules_out_charging() -> None:
+    """An idle quarter at 5 kW is a valid quarter; charging in it is not."""
+    params = BatteryParams(soc_start_kwh=2.0)
+    load, solar = [5000.0, 1000.0], [0.0, 0.0]
+    idle = Plan(charge_w=(0.0, 1000.0), discharge_w=(0.0, 0.0))
+    assert validate_plan(idle, load, solar, params) == []
+    busy = Plan(charge_w=(100.0, 0.0), discharge_w=(0.0, 0.0))
+    assert any(v.startswith("C-3[0]") for v in validate_plan(busy, load, solar, params))

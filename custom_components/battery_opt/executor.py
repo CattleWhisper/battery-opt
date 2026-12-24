@@ -67,6 +67,7 @@ from typing import TYPE_CHECKING, Literal
 
 from .charge_loop import CHARGE_FALLBACK_W
 from .const import BASE_LOAD_W
+from .core.calendar import quarter_index, quarters_in_day
 from .core.plan import BatteryParams, Plan, soc_trajectory, validate_plan
 from .core.static_schedule import chained_start_soc, static_plan
 from .core.tariff import DEFAULT_TARIFF
@@ -84,9 +85,6 @@ if TYPE_CHECKING:
     PlanFactory = Callable[
         [date, Sequence[float], Sequence[float], BatteryParams], Plan
     ]
-
-INTERVALS_PER_DAY = 96
-INTERVAL_MINUTES = 15
 
 # charge_to_soc backstop margin: slightly above the planned end-of-
 # window SoC so the firmware stop never truncates the plan itself.
@@ -195,17 +193,16 @@ class BatteryOptExecutor:
         self._listeners: list[Callable[[], None]] = []
         self.healthy = False
         self.status = "no tick yet"
+        self._unhealthy_notified = False
         self.last_action: Action = "unknown"
         self.plan: Plan | None = None
         self.plan_day: date | None = None
         self.plan_source: PlanSource = "static"
         self._plan_params: BatteryParams | None = None
-        self._load_w = [BASE_LOAD_W] * INTERVALS_PER_DAY
-        self._solar_w = [0.0] * INTERVALS_PER_DAY
         # The vectors the CURRENT plan was built with — validation must
-        # use these, not self._load_w (a dynamic plan carries its own).
-        self._plan_load_w: list[float] = list(self._load_w)
-        self._plan_solar_w: list[float] = list(self._solar_w)
+        # use these (a dynamic plan carries its own).
+        self._plan_load_w: list[float] = []
+        self._plan_solar_w: list[float] = []
         # A dynamic plan demoted by tick-time validation; the identity
         # check stops re-adopting the same object every tick while the
         # coordinator's next refresh (a new object) retries cleanly.
@@ -215,7 +212,7 @@ class BatteryOptExecutor:
         self._commanded_state: BatteryState | None = None
         # Manual override (switch.battery_opt_executor_actuation):
         # False = keep computing everything, skip the driver writes.
-        self.actuation_enabled = True
+        self._actuation_enabled = True
         # ADR-0013: set by the shell when its entities are configured.
         self.power_limiter: PowerLimiter | None = None
         # Net charge last commanded for the limiter (charge-positive);
@@ -233,11 +230,32 @@ class BatteryOptExecutor:
 
         return _remove
 
+    @property
+    def actuation_enabled(self) -> bool:
+        """Whether the driver may write (the manual override switch)."""
+        return self._actuation_enabled
+
+    @actuation_enabled.setter
+    def actuation_enabled(self, enabled: bool) -> None:
+        self._actuation_enabled = enabled
+        if not enabled:
+            # The owner may now change anything on the battery: forget
+            # what it was told, so re-enabling replays the FULL
+            # transition even if no tick runs in between.
+            self._commanded_state = None
+            self._limit_command_w = None
+            self._driver.invalidate()
+
+    def report_unavailable(self, err: DriverUnavailableError) -> None:
+        """Take in repeated write failures seen by the charge loop."""
+        self._commanded_state = None  # unknown: replay next tick
+        self._set_health(healthy=False, status=f"driver unavailable: {err}")
+
     def _set_health(self, *, healthy: bool, status: str) -> None:
-        # Notify on the transition into unhealthy — including a failure
-        # on the very first tick ("no tick yet" counts as pre-healthy).
-        # Repeats of the same failure state stay silent.
-        went_unhealthy = not healthy and (self.healthy or self.status == "no tick yet")
+        # Notify once per stretch of bad health, including one that
+        # starts before the first healthy tick.
+        went_unhealthy = not healthy and not self._unhealthy_notified
+        self._unhealthy_notified = not healthy
         changed = (healthy, status) != (self.healthy, self.status)
         self.healthy = healthy
         self.status = status
@@ -312,6 +330,12 @@ class BatteryOptExecutor:
             return self.plan, self._plan_params
         return self._build_ups(today)
 
+    @staticmethod
+    def _flat_day(day: date) -> tuple[list[float], list[float]]:
+        """Load and solar for the offline plans, as long as the day is."""
+        n = quarters_in_day(day)
+        return [BASE_LOAD_W] * n, [0.0] * n
+
     def _build_ups(self, today: date) -> tuple[Plan, BatteryParams]:
         """
         Build the offline UPS plan: TAR-ranked, no prices needed.
@@ -326,11 +350,12 @@ class BatteryOptExecutor:
             base,
             soc_start_kwh=ups_start_soc_kwh(self._get_measured_start_soc(today), base),
         )
-        self.plan = ups_plan(today, self._load_w, params, tariff=self._tariff)
+        load_w, solar_w = self._flat_day(today)
+        self.plan = ups_plan(today, load_w, params, tariff=self._tariff)
         self.plan_day = today
         self._plan_params = params
-        self._plan_load_w = list(self._load_w)
-        self._plan_solar_w = list(self._solar_w)
+        self._plan_load_w = load_w
+        self._plan_solar_w = solar_w
         self.plan_source = "ups-fallback"
         return self.plan, params
 
@@ -349,6 +374,7 @@ class BatteryOptExecutor:
         # so the static chain's "full" seed would model energy the
         # battery does not have.
         base = self._get_params()
+        load_w, solar_w = self._flat_day(today)
         # ADR-0010: the measured midnight seed outranks both regime
         # defaults. Under static actuation this is what stops the
         # ponta discharge ending on modelled-empty while the real
@@ -361,15 +387,15 @@ class BatteryOptExecutor:
                 base.cap_min_kwh
                 if self.dynamic_enabled
                 else chained_start_soc(
-                    today, self._load_w, self._solar_w, base, tariff=self._tariff
+                    today, load_w, solar_w, base, tariff=self._tariff
                 )
             )
         params = dataclasses.replace(base, soc_start_kwh=start)
-        self.plan = self._plan_factory(today, self._load_w, self._solar_w, params)
+        self.plan = self._plan_factory(today, load_w, solar_w, params)
         self.plan_day = today
         self._plan_params = params
-        self._plan_load_w = list(self._load_w)
-        self._plan_solar_w = list(self._solar_w)
+        self._plan_load_w = load_w
+        self._plan_solar_w = solar_w
         self.plan_source = "static-fallback" if self.dynamic_enabled else "static"
         return self.plan, params
 
@@ -390,7 +416,7 @@ class BatteryOptExecutor:
         """Return what the plan does in the interval containing `now`."""
         if self.plan is None or self.plan_day != now.date():
             return "unknown"
-        index = self._interval_index(now)
+        index = quarter_index(now)
         if index >= len(self.plan):
             return "unknown"
         # ADR-0007: the plan's power vectors are pure state selectors.
@@ -399,10 +425,6 @@ class BatteryOptExecutor:
         if self.plan.discharge_w[index] > 0:
             return "discharge"
         return "hold"
-
-    @staticmethod
-    def _interval_index(now: datetime) -> int:
-        return (now.hour * 60 + now.minute) // INTERVAL_MINUTES
 
     def _charge_window_target_pct(
         self, plan: Plan, params: BatteryParams, index: int
@@ -474,6 +496,9 @@ class BatteryOptExecutor:
         )
         if not changed:
             return
+        # Marked before and after: a write takes seconds, and readings
+        # keep coming while the battery is already following it.
+        limiter.mark_command(net_charge_w)
         if state == "charge":
             if self._commanded_state == "charge" and self.limit_charging:
                 await self._driver.set_charge_power(watts)
@@ -542,7 +567,7 @@ class BatteryOptExecutor:
         if violations:
             self._set_health(healthy=False, status=f"invalid plan: {violations[0]}")
             return
-        index = self._interval_index(now)
+        index = quarter_index(now)
         desired: Action = (
             "charge"
             if plan.charge_w[index] > 0
@@ -554,11 +579,12 @@ class BatteryOptExecutor:
         decision = None if limiter is None else limiter.decide(desired)
         if not self.actuation_enabled:
             # Manual override: everything above still ran (plan and
-            # validation) — only the driver write is skipped. The
-            # commanded state is forgotten so re-enabling replays the
-            # FULL transition: the user may have changed anything.
+            # validation) — only the driver write is skipped. A tick
+            # already running when the switch went off may have set the
+            # commanded state again: forget it here too.
             self._commanded_state = None
             self._limit_command_w = None
+            self._driver.invalidate()
             self.last_action = desired if decision is None else decision.state
             self._set_health(healthy=True, status="ok (actuation disabled)")
             return

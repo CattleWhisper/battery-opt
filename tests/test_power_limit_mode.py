@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING
 import pytest
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import State
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_component import async_update_entity
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
@@ -68,6 +70,13 @@ async def _setup(hass: HomeAssistant, missing: str | None = None) -> MockConfigE
     hass.states.async_set("sensor.grid_power", "500")
     hass.states.async_set("sensor.marstek_power", "0")
     hass.states.async_set(CAP, "2500")
+    for key in (
+        "mode_select",
+        "charge_power_number",
+        "rs485_switch",
+        "work_mode_select",
+    ):
+        hass.states.async_set(BATTERY[key], "unknown")
     entry = MockConfigEntry(
         domain=DOMAIN,
         version=3,
@@ -253,3 +262,79 @@ async def test_the_mode_is_absent_without_its_entities(
     assert entry.runtime_data.power_limiter is None
     for entity_id in (SWITCH, LIMIT, SUPPORT, WRITES):
         assert hass.states.get(entity_id) is None
+
+
+CHARGE_NIGHT = "2026-01-15T03:00:00+00:00"
+
+
+async def test_a_battery_that_rejects_orders_turns_healthy_off(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Real services: HA only logged these errors, and nobody noticed."""
+    freezer.move_to(WINTER_THURSDAY)
+    entry = await _setup(hass)
+    notes = async_mock_service(hass, "persistent_notification", "create")
+
+    async def reject(_call: ServiceCall) -> None:
+        msg = "modbus write failed"
+        raise HomeAssistantError(msg)
+
+    for domain, service in (
+        ("number", "set_value"),
+        ("select", "select_option"),
+        ("switch", "turn_on"),
+        ("switch", "turn_off"),
+    ):
+        hass.services.async_register(domain, service, reject)
+    executor = entry.runtime_data.executor
+    for _ in range(3):
+        await executor.tick(dt_util.now())
+    await hass.async_block_till_done()
+    assert executor.healthy is False
+    assert len(notes) == 1
+
+
+async def test_the_charge_loop_obeys_the_executor_switch(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """With actuation off nothing may write, the charge setpoint included."""
+    freezer.move_to(CHARGE_NIGHT)
+    entry = await _setup(hass)
+    numbers = async_mock_service(hass, "number", "set_value")
+    async_mock_service(hass, "select", "select_option")
+    async_mock_service(hass, "switch", "turn_on")
+    executor = entry.runtime_data.executor
+    # As if a charge had started; the plan itself is not under test.
+    executor.last_action = "charge"
+    executor.actuation_enabled = False
+    hass.states.async_set("sensor.grid_power", "3000")
+    await hass.async_block_till_done()
+    assert numbers == []
+    executor.actuation_enabled = True
+    hass.states.async_set("sensor.grid_power", "3100")
+    await hass.async_block_till_done()
+    assert len(numbers) == 1
+
+
+async def test_charge_loop_failures_reach_healthy(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Setpoint writes fail three times: the executor says so."""
+    freezer.move_to(CHARGE_NIGHT)
+    entry = await _setup(hass)
+    async_mock_service(hass, "persistent_notification", "create")
+    async_mock_service(hass, "select", "select_option")
+    async_mock_service(hass, "switch", "turn_on")
+
+    async def reject(_call: ServiceCall) -> None:
+        msg = "modbus write failed"
+        raise HomeAssistantError(msg)
+
+    hass.services.async_register("number", "set_value", reject)
+    executor = entry.runtime_data.executor
+    executor.last_action = "charge"
+    executor.healthy = True
+    for watts in ("3000", "3100", "3200"):
+        hass.states.async_set("sensor.grid_power", watts)
+        await hass.async_block_till_done()
+    assert executor.healthy is False
