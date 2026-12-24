@@ -460,3 +460,32 @@ average is **~19 W** (~0.46 kWh/day), which is the figure adopted —
 4. Checkpoint B figures are untouched: `BatteryParams` defaults the
    drain to 0; only the production coordinator passes the measured
    value.
+
+---
+
+## Exact optimiser replaces the greedy (2026-12-24)
+
+Same method, data and window as Task 6 (310 days, incl. VAT, net of
+€0.020/kWh wear). The Task 6 and Checkpoint B tables above are kept as they
+were decided on; these are the current numbers.
+
+| Configuration | Greedy €/yr | Exact €/yr | Cycles/yr, before → now |
+|---|---|---|---|
+| 5 kWh, uncapped | 326.73 | **358.87** | 417 → 465 |
+| 5 kWh, plan-wear 0.0467 (default) | 323.64 | **354.92** | 375 → 409 |
+| 5 kWh, plan-wear 0.08 | 315.28 | **345.66** | 343 → 373 |
+| 10 kWh, uncapped | 437.37 | **438.02** | 350 → 354 |
+| Média billing (K₁ 1.10) | 229.05 | **229.05** | 254 → 254 |
+
+- **Where it comes from:** winter weekdays. The greedy paired the evening
+  ponta (dearest) with the night (cheapest), so the battery stayed full all
+  morning. The exact plan empties into the morning ponta and recharges at
+  midday. At 2500 W and plan-wear 0.0467, energy served in ponta goes from
+  912 to 1077 kWh/yr.
+- **Cheias cycling (spec §11 "ask first"):** at the same setting, discharge
+  into cheias goes from 647 to 668 kWh/yr. The plan-wear cap still works.
+- **Forecast error:** replayed with the real load ±50% at random per
+  quarter-hour and 30% above or below the forecast on average, the exact plan
+  stays €32–44/yr ahead of the greedy. Simplified simulation, not the device.
+- **Second unit:** now worth +€79/yr (was +€111), about 18 years of payback.
+  The decision not to buy stands.

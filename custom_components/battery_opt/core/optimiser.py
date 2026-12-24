@@ -1,40 +1,42 @@
 """
-Greedy charge/discharge optimiser (docs/spec.md §7).
+Optimal charge/discharge planner (docs/spec.md §7).
 
-Pure function, no Home Assistant imports (ADR-0001). The algorithm
-pairs the highest-price interval with remaining discharge capacity
-against the cheapest PRECEDING interval with remaining charge
-capacity (causality: energy must be stored before it is used), while
-the C-8 condition holds:
+Pure function, no Home Assistant imports (ADR-0001). Works backwards
+through the day: for each interval it knows what one more stored kWh is
+worth from there on, given how much is already stored. That worth only
+falls as the battery fills, so it is kept as (EUR/kWh, kWh) steps in
+falling order, and one interval adds two options to the steps: buying
+at this price or serving the house at it. The forward pass then charges
+while stored energy is worth at least what it costs, and discharges
+while it is worth less than it earns now (C-8 follows from this).
 
-    price[d] > price[c] / eta_rt + WEAR_COST
+The result is exact, not a heuristic (ADR-0003 amendment, 2026-12-24).
+The greedy it replaced filled the battery overnight for the evening
+ponta, which left no room to serve the winter morning one: EUR 32/yr.
+The names `greedy` elsewhere in the project now mean this plan.
 
-Construction guarantees the constraints rather than repairing them
-afterwards: causality plus a start-at-or-above-floor SoC keeps C-4
-automatic, and each pair is sized against the SoC ceiling over [c, d)
-(C-5). Energy already stored above the floor at day start is "free"
-(its grid cost is sunk): it is discharged into the highest-priced
-intervals whose price beats the wear cost, before any pairing.
-
-Greedy is O(n^2) over 96 intervals — milliseconds. Known limitation
-(ADR-0003): pairs are chosen locally; the gap to the LP optimum is
-typically <2%, and the achieved saving is not strictly monotone in
-capacity (see test_doubling_capacity_never_decreases_saving).
+Energy left at the end of the day has no value here, so energy already
+stored at its start is used wherever the price beats the wear cost.
+A negative delivered price (never seen: K2 and the TAR are added) would
+charge even with no use ahead, since that energy is paid for.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .plan import ARMED_CHARGE_KWH, BatteryParams, Plan
+from .plan import ARMED_CHARGE_KWH, BatteryParams, Plan, saving_vs_no_cycling
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 # Energy quantum below which an allocation is treated as zero (kWh).
 _EPS_KWH = 1e-9
-_MIN_PAIR_KWH = 1e-6
+_MIN_MOVE_KWH = 1e-6
+
+# What stored energy is worth: (EUR per kWh, kWh) steps, dearest first.
+type _Steps = list[tuple[float, float]]
 
 
 @dataclass(frozen=True)
@@ -47,18 +49,14 @@ class SolveResult:
 
 @dataclass
 class _DayState:
-    """Mutable allocation state shared by the two solve phases."""
+    """One day: its limits, and the allocation the solve phases fill in."""
 
     prices: Sequence[float]
     params: BatteryParams
-    discharge_cap: list[float]  # remaining meter kWh out, C-1/C-2
-    charge_cap: list[float]  # remaining grid kWh in, C-3
+    discharge_cap: list[float]  # most meter kWh out, C-1/C-2
+    charge_cap: list[float]  # most grid kWh in, C-3
     charge_e: list[float]
     discharge_e: list[float]
-    soc_end: list[float]  # SoC at the END of each interval
-    charged: set[int] = field(default_factory=set)  # C-7 bookkeeping
-    discharged: set[int] = field(default_factory=set)
-    saving: float = 0.0
 
 
 def _initial_state(
@@ -85,95 +83,72 @@ def _initial_state(
         ],
         charge_e=[0.0] * n,
         discharge_e=[0.0] * n,
-        soc_end=[params.start_soc_kwh] * n,
     )
 
 
-def _discharge_free_energy(state: _DayState) -> None:
-    """
-    Step 0: dump energy stored above the floor where price beats wear.
+def _buy_and_sell(price: float, params: BatteryParams) -> tuple[float, float]:
+    """Return what 1 stored kWh costs to buy and earns when used, at `price`."""
+    eta = params.eta_one_way
+    return price / eta, (price - params.wear_cost_eur_kwh) * eta
 
-    Its grid cost is sunk (paid on a previous day), so in single-day
-    terms every kWh sold above the wear cost is pure gain; holding it
-    has no value here.
-    """
+
+def _worth_after(state: _DayState) -> list[_Steps]:
+    """Return, per interval, what stored energy is worth once it is over."""
     params = state.params
     eta = params.eta_one_way
-    wear = params.wear_cost_eur_kwh
-    n = len(state.prices)
-    free_store = params.start_soc_kwh - params.cap_min_kwh  # kWh in the battery
-    if free_store <= _EPS_KWH:
-        return
-    for i in sorted(range(n), key=lambda k: state.prices[k], reverse=True):
-        if state.prices[i] <= wear or free_store <= _EPS_KWH:
-            break
-        q = min(state.discharge_cap[i], free_store * eta)
-        if q <= _MIN_PAIR_KWH:
-            continue
-        state.discharge_e[i] += q
-        state.discharge_cap[i] -= q
-        state.discharged.add(i)
-        free_store -= q / eta
-        for t in range(i, n):
-            state.soc_end[t] -= q / eta
-        state.saving += q * (state.prices[i] - wear)
+    room = params.cap_usable_kwh - params.cap_min_kwh
+    steps: _Steps = [(0.0, room)]
+    worth: list[_Steps] = []
+    for i in range(len(state.prices) - 1, -1, -1):
+        worth.append(steps)
+        buy, sell = _buy_and_sell(state.prices[i], params)
+        most_in = state.charge_cap[i] * eta
+        options = [*steps, (buy, most_in)]
+        # sell > buy needs a price so negative that burning energy pays:
+        # charging is then the only choice offered (C-7).
+        if sell <= buy:
+            options.append((sell, state.discharge_cap[i] / eta))
+        options.sort(key=lambda step: step[0], reverse=True)
+        # Merged, the steps span [-most_in, room + most_out]; keep [0, room].
+        below, left = most_in, room
+        steps = []
+        for value, width in options:
+            cut = min(below, width)
+            below -= cut
+            kept = min(width - cut, left)
+            if kept > 0.0:
+                steps.append((value, kept))
+                left -= kept
+    worth.reverse()
+    return worth
 
 
-def _place_pair(state: _DayState, d: int) -> bool:
-    """Try to pair discharge interval d with its best preceding charge."""
+def _allocate(state: _DayState) -> None:
+    """Charge or discharge each interval up to where it stops paying."""
     params = state.params
     eta = params.eta_one_way
-    eta_rt = params.eta_roundtrip
-    wear = params.wear_cost_eur_kwh
-    by_price_asc = sorted(range(d), key=lambda k: state.prices[k])
-    for c in by_price_asc:
-        if c in state.discharged or state.charge_cap[c] <= _EPS_KWH:
-            continue
-        if state.prices[d] <= state.prices[c] / eta_rt + wear:
-            return False  # C-8: even the cheapest viable charge fails
-        headroom = min(
-            params.cap_usable_kwh - state.soc_end[t] for t in range(c, d)
-        )  # C-5 over [c, d)
-        q = min(state.discharge_cap[d], state.charge_cap[c] * eta_rt, headroom * eta)
-        if q <= _MIN_PAIR_KWH:
-            continue  # ceiling-blocked from this c; try a dearer one
-        grid = q / eta_rt
-        state.charge_e[c] += grid
-        state.charge_cap[c] -= grid
-        state.charged.add(c)
-        state.discharge_e[d] += q
-        state.discharge_cap[d] -= q
-        state.discharged.add(d)
-        for t in range(c, d):
-            state.soc_end[t] += q / eta
-        state.saving += q * (state.prices[d] - state.prices[c] / eta_rt - wear)
-        return True
-    return False
-
-
-def _pair_intervals(state: _DayState) -> None:
-    """Step 1: greedy pairing (spec §7), highest price d first."""
-    n = len(state.prices)
-    dead: set[int] = set()
-    max_pairs = 4 * n  # safety bound; capacity exhaustion ends it sooner
-    for _ in range(max_pairs):
-        candidates = [
-            i
-            for i in range(n)
-            if i not in dead
-            and i not in state.charged
-            and state.discharge_cap[i] > _EPS_KWH
-        ]
-        if not candidates:
-            break
-        d = max(candidates, key=lambda k: state.prices[k])
-        if not _place_pair(state, d):
-            dead.add(d)
+    stored = params.start_soc_kwh - params.cap_min_kwh
+    for i, steps in enumerate(_worth_after(state)):
+        buy, sell = _buy_and_sell(state.prices[i], params)
+        # Ties charge and discharge now rather than later: a shortfall
+        # can then still recover.
+        fill_to = sum(width for value, width in steps if value >= buy)
+        drain_to = sum(width for value, width in steps if value > sell)
+        if stored < fill_to:
+            grid = min(state.charge_cap[i], (fill_to - stored) / eta)
+            if grid > _MIN_MOVE_KWH:
+                state.charge_e[i] = grid
+                stored += grid * eta
+        elif stored > drain_to and sell <= buy:
+            meter = min(state.discharge_cap[i], (stored - drain_to) * eta)
+            if meter > _MIN_MOVE_KWH:
+                state.discharge_e[i] = meter
+                stored -= meter / eta
 
 
 def _arm_charge_extensions(state: _DayState) -> None:
     """
-    Step 2: hold the CHARGE state past each run while it stays useful.
+    Last step: hold the CHARGE state past each run while it stays useful.
 
     Owner decision 2026-08-13 (spec §7): every quarter after a charge
     run that could still profitably feed a remaining discharge (the
@@ -185,9 +160,8 @@ def _arm_charge_extensions(state: _DayState) -> None:
     shortfalls (anti-feed discharged a deeper-than-forecast load; the
     charge loop was throttled) then recover in the armed time: the
     loop charges at full power and the firmware percent-target stops
-    at ACTUAL full. `state.saving` is adjusted by the exact modelled
-    cost delta so it still matches the evaluator; the plan may
-    therefore model up to a few 1e-4 EUR of insurance cost.
+    at ACTUAL full. The plan may therefore model up to a few 1e-4 EUR
+    of insurance cost.
     """
     params = state.params
     eta_rt = params.eta_roundtrip
@@ -238,16 +212,11 @@ def _arm_charge_extensions(state: _DayState) -> None:
         need = ARMED_CHARGE_KWH * len(candidates)
         for c in candidates:
             state.charge_e[c] = ARMED_CHARGE_KWH
-            state.charge_cap[c] -= ARMED_CHARGE_KWH
-            state.charged.add(c)
-            state.saving -= state.prices[c] * ARMED_CHARGE_KWH
         for d in range(run_end - 1, run_start - 1, -1):
             take = min(state.charge_e[d] - ARMED_CHARGE_KWH, need)
             if take <= 0.0:
                 continue
             state.charge_e[d] -= take
-            state.charge_cap[d] += take
-            state.saving += state.prices[d] * take
             need -= take
             if need <= 0.0:
                 break
@@ -265,12 +234,12 @@ def solve(
         msg = f"length mismatch: prices {n}, load {len(load_w)}, solar {len(solar_w)}"
         raise ValueError(msg)
     state = _initial_state(prices, load_w, solar_w, params)
-    _discharge_free_energy(state)
-    _pair_intervals(state)
+    _allocate(state)
     _arm_charge_extensions(state)
     dt = params.interval_hours
     plan = Plan(
         charge_w=tuple(e / dt * 1000 for e in state.charge_e),
         discharge_w=tuple(e / dt * 1000 for e in state.discharge_e),
     )
-    return SolveResult(plan=plan, forecast_saving_eur=state.saving)
+    saving = saving_vs_no_cycling(plan, prices, params)
+    return SolveResult(plan=plan, forecast_saving_eur=saving)

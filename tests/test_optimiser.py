@@ -1,10 +1,9 @@
 """
-Tests for the greedy optimiser (core/optimiser.py, spec §7).
+Tests for the optimiser (core/optimiser.py, spec §7).
 
 The property tests are the heart of this file: over many random days
-no plan may violate C-1..C-7, and the greedy must never lose to the
-static baseline — that comparison catches wear-cost sign errors and
-SoC-repair bugs that produce plausible-looking plans.
+no plan may violate C-1..C-7, none may lose to the static baseline, and
+on days small enough to try every plan, none may lose to the best one.
 """
 
 import dataclasses
@@ -110,12 +109,17 @@ def test_wear_zero_cycles_at_least_as_much() -> None:
 
 
 def test_wear_above_max_spread_no_cycling() -> None:
-    """A wear cost above any achievable spread stops all cycling."""
+    """
+    A wear cost above any achievable spread stops all cycling.
+
+    Only a negative price still charges: that energy is paid for.
+    """
     _, prices, load, solar = _random_day(11)
     max_spread = max(prices) - min(prices) / PARAMS.eta_roundtrip
     params = dataclasses.replace(PARAMS, wear_cost_eur_kwh=max_spread + 0.01)
     result = solve(prices, load, solar, params)
-    assert sum(result.plan.charge_w) == 0
+    charged = [i for i in range(N) if result.plan.charge_w[i] > 0]
+    assert all(prices[i] < 0 for i in charged)
     assert sum(result.plan.discharge_w) == 0
 
 
@@ -167,9 +171,9 @@ def test_property_no_constraint_violations_over_1000_days() -> None:
         assert result.forecast_saving_eur >= -1e-9, f"seed {seed}"
 
 
-def test_property_greedy_never_loses_to_static() -> None:
+def test_property_never_loses_to_static() -> None:
     """
-    PROPERTY: greedy saving >= static saving, always, same conditions.
+    PROPERTY: optimised saving >= static saving, always, same conditions.
 
     The highest-value test in the suite: it catches wear-cost sign
     errors and SoC-repair bugs that produce plausible-looking plans.
@@ -179,11 +183,11 @@ def test_property_greedy_never_loses_to_static() -> None:
         day, prices, load, solar = _random_day(seed)
         for start in (None, 5.0):
             params = dataclasses.replace(PARAMS, soc_start_kwh=start)
-            greedy = solve(prices, load, solar, params)
+            best = solve(prices, load, solar, params)
             static = static_plan(day, load, solar, params)
             static_saving = saving_vs_no_cycling(static, prices, params)
-            assert greedy.forecast_saving_eur >= static_saving - 1e-9, (
-                f"seed {seed} start {start}: greedy {greedy.forecast_saving_eur:.4f}"
+            assert best.forecast_saving_eur >= static_saving - 1e-9, (
+                f"seed {seed} start {start}: optimised {best.forecast_saving_eur:.4f}"
                 f" < static {static_saving:.4f} on {day}"
             )
 
@@ -193,27 +197,135 @@ def test_doubling_capacity_never_decreases_saving() -> None:
     PROPERTY: cap_usable 10 kWh saves at least as much as 5 kWh.
 
     This is the Checkpoint B second-unit lever: more capacity only
-    relaxes the C-5 ceiling, so the OPTIMAL saving is monotone in
-    capacity. The greedy is not provably monotone: when the 5 kWh
-    ceiling blocks a pair, the forced fallback occasionally lands on
-    a luckier allocation than the canonical greedy path taken at
-    10 kWh. Measured over these 200 deliberately wilder-than-real
-    days: 4 seeds show a deficit, worst 0.69% / EUR 0.025 per day —
-    a known greedy artifact within ADR-0003's accepted <2% gap, and
-    the Checkpoint B comparison runs on annual aggregates where it
-    cancels. Encoded guarantee: per-seed deficit bounded by
-    max(1%, EUR 0.03), aggregate strictly monotone.
+    relaxes the C-5 ceiling, so an optimal saving cannot fall. The
+    slack covers the armed quarters' cost (a few 1e-4 EUR).
     """
-    total_single = total_doubled = 0.0
     doubled_params = dataclasses.replace(PARAMS, cap_usable_kwh=10.0)
     for seed in range(200):
         _, prices, load, solar = _random_day(seed)
-        single = solve(prices, load, solar, PARAMS)
-        doubled = solve(prices, load, solar, doubled_params)
-        total_single += single.forecast_saving_eur
-        total_doubled += doubled.forecast_saving_eur
-        slack = max(0.03, 0.01 * single.forecast_saving_eur)
-        assert doubled.forecast_saving_eur >= single.forecast_saving_eur - slack, (
-            f"seed {seed}"
+        single = solve(prices, load, solar, PARAMS).forecast_saving_eur
+        doubled = solve(prices, load, solar, doubled_params).forecast_saving_eur
+        assert doubled >= single - 1e-3, f"seed {seed}"
+
+
+def test_a_winter_day_serves_both_pontas() -> None:
+    """
+    The night charge must not fill the battery for the evening ponta.
+
+    The evening is dearest and the night cheapest, but one full charge
+    held all day serves 3.46 kWh. Emptying into the morning ponta and
+    recharging at midday serves all 5.2 kWh of both.
+    """
+    prices = [0.10] * 28 + [0.18] * 10 + [0.32] * 10
+    prices += [0.15] * 26 + [0.36] * 10 + [0.18] * 12
+    result = solve(prices, [1040.0] * N, [0.0] * N, PARAMS)
+    served = [w / 4000 for w in result.plan.discharge_w]
+    assert sum(served[38:48]) == pytest.approx(2.6)
+    assert sum(served[74:84]) == pytest.approx(2.6)
+
+
+def _best_saving(
+    prices: list[float], steps: list[tuple[int, int]], room: int, params: BatteryParams
+) -> float:
+    """
+    Try every plan that moves whole kWh in and out of the battery.
+
+    `steps` holds each interval's (charge, discharge) limit. With whole
+    limits some best plan moves whole kWh, so this is the true optimum.
+    """
+    eta = params.eta_one_way
+    best = {round(params.start_soc_kwh - params.cap_min_kwh): 0.0}
+    for price, (most_in, most_out) in zip(prices, steps, strict=True):
+        reached: dict[int, float] = {}
+        for soc, saving in best.items():
+            for move in range(-min(most_out, soc), min(most_in, room - soc) + 1):
+                cash = (
+                    -move * price / eta
+                    if move > 0
+                    else -move * eta * (price - params.wear_cost_eur_kwh)
+                )
+                key = soc + move
+                reached[key] = max(reached.get(key, -1e9), saving + cash)
+        best = reached
+    return max(best.values())
+
+
+def test_property_no_plan_saves_more() -> None:
+    """PROPERTY: the saving equals the best of every possible plan."""
+    for seed in range(300):
+        rng = random.Random(seed)
+        n = rng.randint(2, 14)
+        room = rng.randint(1, 6)
+        base = BatteryParams(
+            cap_min_kwh=1.0,
+            cap_usable_kwh=1.0 + room,
+            soc_start_kwh=1.0 + rng.randint(0, room),
+            p_usable_w=1e6,
+            p_discharge_max_w=1e6,
+            wear_cost_eur_kwh=rng.choice([0.0, 0.02, 0.0467]),
+            interval_hours=1.0,
         )
-    assert total_doubled > total_single
+        eta = base.eta_one_way
+        most_in = rng.randint(1, 3)
+        params = dataclasses.replace(base, p_charge_max_w=most_in * 1000 / eta)
+        # Few distinct prices, so that ties are common. The negative one
+        # is small enough that burning energy never pays.
+        lowest = -0.02 if base.wear_cost_eur_kwh else 0.0
+        prices = [rng.choice([lowest, 0.05, 0.1, 0.12, 0.2, 0.35]) for _ in range(n)]
+        most_out = [rng.randint(0, 3) for _ in range(n)]
+        load = [kwh * eta * 1000 for kwh in most_out]
+        result = solve(prices, load, [0.0] * n, params)
+        assert validate_plan(result.plan, load, [0.0] * n, params) == []
+        best = _best_saving(prices, [(most_in, out) for out in most_out], room, params)
+        assert result.forecast_saving_eur == pytest.approx(best, abs=1e-4), seed
+
+
+def test_equal_prices_charge_early() -> None:
+    """At one price the charge runs first, so a shortfall can recover."""
+    prices = [0.08] * 40 + [0.35] * 8
+    charge = solve(prices, [1000.0] * 48, [0.0] * 48, PARAMS).plan.charge_w
+    assert charge[0] == pytest.approx(PARAMS.p_charge_max_w)
+
+
+def test_a_very_negative_price_never_charges_and_discharges() -> None:
+    """C-7 holds even where burning energy in the round trip would pay."""
+    prices = [-0.5, 0.1, -0.5, -0.6, 0.3, -0.5]
+    load = [1040.0] * 6
+    for start in (None, 3.0, 5.0):
+        params = dataclasses.replace(PARAMS, soc_start_kwh=start)
+        plan = solve(prices, load, [0.0] * 6, params).plan
+        assert validate_plan(plan, load, [0.0] * 6, params) == []
+        assert all(plan.discharge_w[i] == 0 for i in (0, 2, 3, 5))
+
+
+def test_equal_prices_discharge_early() -> None:
+    """At one price stored energy is used first come, first served."""
+    params = dataclasses.replace(PARAMS, soc_start_kwh=1.85)
+    discharge = solve([0.3] * 8, [1000.0] * 8, [0.0] * 8, params).plan.discharge_w
+    assert discharge[0] == pytest.approx(1000.0)
+    assert discharge[7] == 0
+
+
+def test_very_negative_prices_still_get_the_best_plan() -> None:
+    """Where only charging is allowed, the rest of the day still fits it."""
+    params = BatteryParams(
+        cap_min_kwh=1.0,
+        cap_usable_kwh=4.0,
+        p_usable_w=1e6,
+        p_discharge_max_w=1e6,
+        interval_hours=1.0,
+    )
+    eta = params.eta_one_way
+    params = dataclasses.replace(params, p_charge_max_w=1000 / eta)
+    for seed in range(300):
+        rng = random.Random(seed)
+        prices = [rng.choice([-0.6, -0.5, 0.1, 0.3]) for _ in range(8)]
+        load = [rng.randint(0, 2) * eta * 1000 for _ in range(8)]
+        steps = [
+            (1, 0 if price < 0 else round(w / eta / 1000))
+            for price, w in zip(prices, load, strict=True)
+        ]
+        result = solve(prices, load, [0.0] * 8, params)
+        assert result.forecast_saving_eur == pytest.approx(
+            _best_saving(prices, steps, 3, params), abs=1e-4
+        ), seed

@@ -12,7 +12,7 @@
 
 A Home Assistant integration that, each day after OMIE publishes day-ahead prices, computes the optimal charge/discharge plan for the next day's 96 fifteen-minute intervals and executes it through the `marstek_venus_modbus` integration.
 
-**Why:** the static seasonal schedule yields **€196/year measured** (Task 6 backtest; the MA30-era estimate was ~€267). The dynamic optimiser adds **+€131/year measured** (Checkpoint B; estimated €30–80 pre-backtest) by exploiting:
+**Why:** the static seasonal schedule yields **€196/year measured** (Task 6 backtest; the MA30-era estimate was ~€267). The dynamic optimiser adds **+€163/year measured** (+€131 at Checkpoint B, before it became exact; estimated €30–80 pre-backtest) by exploiting:
 
 1. picking the cheapest quarter-hour within each period;
 2. the seasonal inversion of the charging window (vazio in winter, midday in summer);
@@ -31,7 +31,7 @@ A Home Assistant integration that, each day after OMIE publishes day-ahead price
 | SC-3 | Reserve floor respected | `SoC >= 27%` in every interval |
 | SC-4 | Beats the static baseline | Realised saving ≥ static + €30/year |
 | SC-5 | Graceful degradation | With no prices, runs the fixed seasonal schedule without intervention, marked `fallback: static` on the plan sensor |
-| SC-6 | Ponta covered | Summer months: ≥95% of ponta consumption served by battery or solar. Winter months: tracked against the one-unit deliverable ceiling — 3.46 kWh/day vs the 5.2 kWh weekday demand (~67%, Checkpoint B measurement) — not gated |
+| SC-6 | Ponta covered | Summer months: ≥95% of ponta consumption served by battery or solar. Winter months: tracked against the one-unit deliverable ceiling — 3.46 kWh per charge vs the 5.2 kWh weekday demand (~67%, Checkpoint B measurement) — not gated |
 | SC-7 | Calendar correct | Weekly totals: 15 h ponta (summer), 25 h (winter) |
 
 ---
@@ -61,7 +61,7 @@ A Home Assistant integration that, each day after OMIE publishes day-ahead price
 |---|---|---|
 | Form factor | **Custom integration** (HACS) | ADR-0002 |
 | Repository | **Single**, with `core/` free of HA dependencies | ADR-0001 |
-| Optimiser | **Own greedy** in v1; EMHASS reconsidered in v2 | ADR-0003 |
+| Optimiser | **Own, exact** (a greedy until 2026-12-24) | ADR-0003 |
 | OMIE prices | HA core `omie` integration — the `get_prices_for_date` service (its sensors carry only the current price) | — |
 | Battery | `marstek_venus_modbus` via service calls | ADR-0004 |
 | Tests | `pytest` + `pytest-homeassistant-custom-component` | — |
@@ -137,25 +137,32 @@ tariff parameter (ADR-0012); tables in `docs/tariff-reference.md` §3.
 
 ---
 
-## 7. Algorithm (v1: greedy)
+## 7. Algorithm
 
 ```
 1. Compute per-interval capacities (C-1..C-3)
-2. REPEAT:
-     d = highest-price interval with remaining discharge capacity
-     c = lowest-price interval BEFORE d with remaining charge capacity
-     IF price[d] <= price[c]/eta_rt + WEAR_COST: STOP
-     q = min(discharge_cap[d], charge_cap[c]*eta_rt, energy_available)
-     record pair; update residual capacities
-3. Check the SoC trajectory (C-4, C-5); drop the least profitable pair if violated
+2. Backwards, from the last interval to the first:
+     worth = value of one more stored kWh from here on, by kWh already
+             stored, as steps in falling order (0 at the end of the day)
+     add two steps for this interval:
+       buy  = price / eta_c                  (up to the charge limit)
+       sell = (price - WEAR_COST) * eta_d    (up to the discharge limit)
+     keep the steps that lie between CAP_MIN and CAP_USABLE
+3. Forwards: charge while stored energy is worth >= buy, discharge while
+   it is worth <= sell, otherwise hold
 4. Return the plan
 ```
 
-**Complexity:** O(n²), n = 96 → milliseconds.
+**Complexity:** O(n²), n = 96 → well under a millisecond.
 
-**Known limitation:** greedy picks pairs locally. With one battery and 96 intervals, the gap to optimal is typically <2%. If the backtest shows more than €10/year of headroom, reconsider EMHASS (ADR-0003).
+**Exact** (2026-12-24, ADR-0003 amendment): no plan within C-1..C-7 saves
+more over the day. The tests compare it with every possible plan on small
+days. The exception is a delivered price below about -€0.18/kWh, where
+burning energy in the round trip would pay: such an interval only charges.
+The v1 greedy lost ~€32/year, all in winter: it filled the battery at night
+for the evening ponta and had no room to serve the morning one too.
 
-**Implementation note (Checkpoint A):** `core/optimiser.py` guarantees C-1..C-7 **by construction** (causality plus ceiling-checked pair sizing) rather than step 3's validate-and-repair; step 3 survives as the executor's independent validation of every plan before actuation (spec §11).
+**Implementation note (Checkpoint A):** `core/optimiser.py` guarantees C-1..C-7 **by construction** rather than by checking and repairing the plan; the executor still runs an independent validation of every plan before actuation (spec §11).
 
 **Charge-window arming (owner decision 2026-08-13, both planners):**
 after the solve/window fill, every quarter that could still profitably

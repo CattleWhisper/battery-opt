@@ -143,7 +143,9 @@ invoice measured 644):
 average that hides the weekday reality — ponta exists only Mon–Fri, at
 5 h/weekday = **5.2 kWh**, against **3.46 kWh deliverable** above the
 reserve floor (3.65 kWh × √η). One 5 kWh unit covers all of summer
-ponta but only **~67% of winter weekday ponta**; capacity binds on
+ponta but only **~67% of winter weekday ponta on one charge** (since
+2026-12-24 the optimiser also recharges at midday when it pays, and can
+serve both pontas; the static schedule cannot); capacity binds on
 winter weekdays (which is exactly what the second-unit measurement
 priced at +€111/yr — not bought). Elsewhere the window length and the
 household load bind. The original "one unit covers 100% in both
@@ -183,12 +185,13 @@ Task 6 backtest** (11 quarter-hourly months of real OMIE data, net of
 |---|---|
 | No cycling | €0 |
 | **Static seasonal schedule** | **€196** (was est. ~€267: full-coverage assumption, wear not netted) |
-| **Dynamic (greedy, uncapped)** | **€327** (est. band was €300–345) |
+| **Dynamic (uncapped)** | **€359** (€327 with the greedy used until 2026-12-24) |
+| **Dynamic, plan-wear 0.0467 (production default)** | **€355** (was €324) |
 | Theoretical ceiling | Bounded by household load, not battery capacity |
 
-Battery payback at €1,400: ~7.1 years static, ~4.3 dynamic. Cycle life at the uncapped greedy's 417 cycles/yr: ~14 years — the 10-year warranty still binds first; production runs capped (see `docs/findings.md` §Checkpoint B decisions).
+Battery payback at €1,400: ~7.1 years static, ~3.9 dynamic. Cycle life at the uncapped 465 cycles/yr: ~13 years — the 10-year warranty still binds first; production runs capped (see `docs/findings.md` §Checkpoint B decisions).
 
-**Second unit: measured +€111/year, ~12.7-year payback. Decision: not purchased** (Checkpoint B). The binding constraint is the household load (1.04 kW), not capacity — adding storage does not create hours in the day.
+**Second unit: +€79/year, ~18-year payback** (measured +€111 and ~12.7 years at Checkpoint B, before the optimiser used one unit fully). **Decision: not purchased.** The binding constraint is the household load (1.04 kW), not capacity — adding storage does not create hours in the day.
 
 ---
 

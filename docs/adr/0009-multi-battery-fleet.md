@@ -107,8 +107,8 @@ constants (ADR-0003's Checkpoint B lever). The pinned Home Assistant
   on the fleet): whether two units in simultaneous anti-feed fight over
   the same meter (the classic multi-inverter zero-export interplay);
   the no-watchdog behaviour re-checked per unit and firmware; the
-  ADR-0003 "<2% gap to optimal" claim re-verified at 10 kWh (the
-  backtest suggests it holds).
+  ADR-0003 "<2% gap to optimal" claim re-verified at 10 kWh (settled
+  2026-12-24: the optimiser is now exact).
 - Implementation was pulled forward ahead of any purchase (owner
   2026-08-18, plan Task 16): the fleet code ships tested at N=2 in
   software only, N=1 must behave identically, and the bench gates

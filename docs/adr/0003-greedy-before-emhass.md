@@ -1,6 +1,6 @@
 # ADR-0003: Own greedy optimiser before considering EMHASS
 
-**Status:** Accepted · **Date:** 2026-08 · **Revisit:** Checkpoint B
+**Status:** Accepted, amended 2026-12-24 · **Date:** 2026-08 · **Revisit:** Checkpoint B
 
 ## Context
 
@@ -23,3 +23,18 @@ Implement an **own greedy** in v1. Reassess EMHASS at Checkpoint B, with backtes
 - If the backtest shows the greedy losing **>€10/year** against optimal, adopt EMHASS in Phase 2, or implement an LP with `pulp`/`scipy`.
 - An LP inside the integration requires `async_add_executor_job` (see ADR-0002).
 - EMHASS advantages left unexploited until then: 48 h horizon (which would resolve the open question on end-of-day SoC target), MPC mode, and maintained load forecasting.
+
+## Amendment (2026-12-24): the greedy is replaced by an exact planner
+
+The first consequence above came true. The greedy lost **€32/year** to the
+optimum (€326.73 against €358.87, same backtest), not the <2% assumed here.
+
+Neither EMHASS nor an LP library was needed. With one battery and linear
+prices, the value of stored energy only falls as the battery fills, so a
+backwards pass over the day gives the exact optimum (`core/optimiser.py`,
+spec §7). It is pure Python, adds no dependency, and takes about 0.3 ms per
+day, so it stays inline on the event loop.
+
+The names stay: `greedy` in the code, the sensor attributes, the storage
+keys and `backtest/run.py --strategy greedy` now means this plan.
+Renaming them would break dashboards and stored data for no gain.

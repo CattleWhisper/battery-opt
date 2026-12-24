@@ -8,10 +8,10 @@ periods — the TAR, not the OMIE market price, is what pays
 
 **Status: control code complete, bench verification pending.** The
 domain core — tri-horária weekly calendar, EDP Indexada price model,
-greedy optimiser, static baseline — is backtested over 11 months of
+optimal planner, static baseline — is backtested over 11 months of
 real quarter-hourly OMIE data and runs entirely outside Home
 Assistant. Measured on real data: **€196/yr saving** for the static
-seasonal schedule, **€324/yr** for the capped dynamic optimiser
+seasonal schedule, **€355/yr** for the capped dynamic optimiser
 (incl. VAT, net of wear); full numbers in `docs/findings.md`. The
 battery control state machine (ADR-0006: CHARGE / HOLD / DISCHARGE,
 discharge via the firmware's zero-export anti-feed mode) and the
@@ -72,7 +72,8 @@ Disabling or deleting the integration stops a running charge (unless
 the manual override is on). Restarting Home Assistant does not: the
 charge goes on to its target and the plan takes over again.
 
-**Dynamic actuation (Task 12).** The capped-greedy plan always runs
+**Dynamic actuation (Task 12).** The dynamic plan (called `greedy`, after
+the algorithm it first used) always runs
 as an advisory dry-run (`sensor.battery_opt_plan`'s `schedule`,
 `sensor.battery_opt_vs_static`). Whether the executor *actuates* it
 is the **Dry-run** config option: ON (the default) keeps actuation on
