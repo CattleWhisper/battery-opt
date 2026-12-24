@@ -10,7 +10,7 @@ uniform constants that cannot change the optimum — they enter
 
 Every constant here comes from CONTEXT.md / docs/tariff-reference.md.
 Do not invent or "correct" values: they are verifiable against the
-ERSE 2026 tariff order and the EDP standardised offer sheets.
+ERSE 2026 and 2027 tariff orders and the EDP standardised offer sheets.
 """
 
 from __future__ import annotations
@@ -38,6 +38,17 @@ TAR_ENERGIA_2026: dict[Period, float] = {
 }
 TAR_POTENCIA_2026 = 0.2291  # EUR/day @ 4.6 kVA — constant, reporting only
 VAT = 1.23  # uniform multiplier — reporting only
+
+# --- TAR, Diretiva ERSE 7/2026, BTN <=20.7 kVA, from 2027-01-01 ---
+TAR_ENERGIA_2027: dict[Period, float] = {
+    "ponta": 0.1658,
+    "cheias": 0.0333,
+    "vazio": 0.0150,
+}
+TAR_POTENCIA_2027 = 0.2157  # EUR/day @ 4.6 kVA
+TAR_SIMPLES_2027 = 0.0457
+TAR_BI_FORA_DE_VAZIO_2027 = 0.0609
+TAR_BI_VAZIO_2027 = 0.0150
 
 TarTable = dict[Period, float]
 TarTables = tuple[tuple[date, TarTable], ...]
@@ -72,23 +83,39 @@ TAR_BI_VAZIO_2026 = 0.0158
 # TAR values are versioned by effective date on an axis INDEPENDENT of
 # the hour-span calendar (see ADR-0005 consequences): ERSE revises the
 # values annually (+3.5% BTN 2025->2026) on a different cadence from
-# period-hour reforms. Adding a 2027 row here must never touch
+# period-hour reforms. Adding a row here must never touch
 # calendar.CALENDARS, and vice versa.
-TAR_TABLES: TarTables = ((date(2026, 1, 1), TAR_ENERGIA_2026),)
+TAR_TABLES: TarTables = (
+    (date(2026, 1, 1), TAR_ENERGIA_2026),
+    (date(2027, 1, 1), TAR_ENERGIA_2027),
+)
 
 # Same versioning, one series per option. "tri" IS `TAR_TABLES`.
 TAR_TABLES_BY_OPTION: dict[Option, TarTables] = {
-    "simples": ((date(2026, 1, 1), flat_table(TAR_SIMPLES_2026)),),
-    "bi": ((date(2026, 1, 1), bi_table(TAR_BI_VAZIO_2026, TAR_BI_FORA_DE_VAZIO_2026)),),
+    "simples": (
+        (date(2026, 1, 1), flat_table(TAR_SIMPLES_2026)),
+        (date(2027, 1, 1), flat_table(TAR_SIMPLES_2027)),
+    ),
+    "bi": (
+        (date(2026, 1, 1), bi_table(TAR_BI_VAZIO_2026, TAR_BI_FORA_DE_VAZIO_2026)),
+        (date(2027, 1, 1), bi_table(TAR_BI_VAZIO_2027, TAR_BI_FORA_DE_VAZIO_2027)),
+    ),
     "tri": TAR_TABLES,
 }
 
-# "forward": apply the CURRENT (latest) TAR table to every date. The
-# backtest estimates forward economics under the tariff we are moving
-# to — it is not a reconstruction of historical bills. "historical"
-# (per-date lookup) exists for reconciliation work but is not the
-# default.
-TAR_POLICY = "forward"
+# TAR potência @ 4.6 kVA (EUR/day), the same for every option.
+TAR_POTENCIA_TABLE: tuple[tuple[date, float], ...] = (
+    (date(2026, 1, 1), TAR_POTENCIA_2026),
+    (date(2027, 1, 1), TAR_POTENCIA_2027),
+)
+
+# "in_force": the table in force on the date; dates before the first
+# table use the first one, so the backtest's 2025 data is priced under
+# the 2026 TAR (forward economics, not a reconstruction of bills).
+# "historical" is the same lookup but refuses those earlier dates.
+# "forward" applies the LATEST table to every date — never for live
+# prices: it would apply a published table before it takes effect.
+TAR_POLICY = "in_force"
 
 
 def tar_energia_for(
@@ -107,8 +134,8 @@ def tar_energia_for(
         tables = TAR_TABLES_BY_OPTION[option]
     if policy == "forward":
         return tables[-1][1]
-    if policy == "historical":
-        chosen: TarTable | None = None
+    if policy in ("in_force", "historical"):
+        chosen = tables[0][1] if policy == "in_force" else None
         for effective, table in tables:
             if effective <= on:
                 chosen = table
@@ -118,6 +145,15 @@ def tar_energia_for(
         return chosen
     msg = f"Unknown TAR policy: {policy!r}"
     raise ValueError(msg)
+
+
+def tar_potencia_for(on: date) -> float:
+    """TAR potência (EUR/day @ 4.6 kVA) in force on a date, as "in_force"."""
+    chosen = TAR_POTENCIA_TABLE[0][1]
+    for effective, value in TAR_POTENCIA_TABLE:
+        if effective <= on:
+            chosen = value
+    return chosen
 
 
 # Injectable K1/K2/PERDAS/TAR are the Task 2 spec (Horária vs Média

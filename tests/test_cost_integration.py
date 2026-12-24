@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from custom_components.battery_opt.core.tariff import DEFAULT_TARIFF
 from custom_components.battery_opt.cost import FIXED_EUR_PER_DAY, CostTracker
 
 if TYPE_CHECKING:
@@ -29,8 +30,11 @@ def _set_energy(hass: HomeAssistant, value: float) -> None:
     hass.states.async_set(ENTITY_ID, str(value), {"unit_of_measurement": "kWh"})
 
 
-async def test_delta_accumulation_across_price_changes(hass: HomeAssistant) -> None:
+async def test_delta_accumulation_across_price_changes(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
     """Two deltas priced differently both land in variable_eur."""
+    freezer.move_to("2026-07-15T12:00:00+00:00")
     _set_energy(hass, 100.0)
     prices = iter([0.10, 0.20])
     tracker = CostTracker(hass, "entry1", ENTITY_ID, lambda: next(prices))
@@ -166,4 +170,28 @@ async def test_an_overnight_outage_is_not_booked_on_the_new_day(
     hass.states.async_set(ENTITY_ID, "21", {"unit_of_measurement": "kWh"})
     await hass.async_block_till_done()
     assert tracker.state.energy_today_kwh == pytest.approx(1.0)
+    tracker.async_stop()
+
+
+async def test_the_fixed_term_changes_with_the_tar_at_new_year(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A tracker left running over New Year picks up the 2027 TAR potência."""
+    await hass.config.async_set_time_zone("Europe/Lisbon")
+    freezer.move_to("2026-12-31T23:59:00+00:00")
+    _set_energy(hass, 10.0)
+    tracker = CostTracker(
+        hass,
+        "newyear",
+        ENTITY_ID,
+        lambda: 0.20,
+        fixed_eur_on=DEFAULT_TARIFF.fixed_eur_on,
+    )
+    await tracker.async_start()
+    assert tracker.state.fixed_eur == pytest.approx(0.3462)
+    freezer.move_to("2027-01-01T00:03:00+00:00")
+    _set_energy(hass, 10.4)
+    await hass.async_block_till_done()
+    assert tracker.state.day == "2027-01-01"
+    assert tracker.state.fixed_eur == pytest.approx(0.3328)
     tracker.async_stop()

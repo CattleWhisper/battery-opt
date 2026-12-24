@@ -18,8 +18,11 @@ from custom_components.battery_opt.core.prices import (
     TAR_ENERGIA_2026,
     TAR_POLICY,
     TAR_TABLES,
+    Option,
+    TarTable,
     price,
     tar_energia_for,
+    tar_potencia_for,
     total_daily_cost,
 )
 
@@ -106,47 +109,93 @@ def test_monthly_arbitrage_table(
     assert net == pytest.approx(expected_net, abs=2.5e-3)
 
 
-def test_tar_policy_is_forward() -> None:
+def test_tar_policy_is_in_force() -> None:
     """
-    TAR_POLICY is "forward": the latest table applies to every date.
+    TAR_POLICY is "in_force": each date gets the table in force on it.
 
-    Deliberate (Checkpoint A review): the backtest estimates FORWARD
-    economics under the tariff being moved to (Indexada Horária with
-    current ERSE TAR), not a reconstruction of historical bills. ERSE
-    reported a +3.5% BTN TAR variation 2025->2026, so applying the 2026
-    table to Sep-Dec 2025 data is a real modelling choice, not a
-    rounding detail. A "historical" per-date policy exists for future
-    reconciliation work.
+    It was "forward" (the latest table for every date) while 2026 was
+    the only row. With a 2027 row that would price December 2026 at
+    2027 values, so production needs the date lookup. "forward" and
+    the strict "historical" remain available by name.
     """
-    assert TAR_POLICY == "forward"
+    assert TAR_POLICY == "in_force"
 
 
-def test_forward_policy_applies_current_table_to_past_dates() -> None:
-    """Sep 2025 data is priced with the 2026 TAR under "forward"."""
+def test_dates_before_the_first_table_use_the_first_table() -> None:
+    """
+    Sep 2025 data is still priced with the 2026 TAR.
+
+    Deliberate (Checkpoint A review): the backtest estimates the
+    economics of the tariff being moved to, not historical bills.
+    """
     assert tar_energia_for(date(2025, 9, 1)) == TAR_ENERGIA_2026
+
+
+@pytest.mark.parametrize(
+    ("option", "last_2026", "first_2027"),
+    [
+        (
+            "tri",
+            {"ponta": 0.2452, "cheias": 0.0412, "vazio": 0.0158},
+            {"ponta": 0.1658, "cheias": 0.0333, "vazio": 0.0150},
+        ),
+        (
+            "bi",
+            {"ponta": 0.0835, "cheias": 0.0835, "vazio": 0.0158},
+            {"ponta": 0.0609, "cheias": 0.0609, "vazio": 0.0150},
+        ),
+        (
+            "simples",
+            {"ponta": 0.0607, "cheias": 0.0607, "vazio": 0.0607},
+            {"ponta": 0.0457, "cheias": 0.0457, "vazio": 0.0457},
+        ),
+    ],
+)
+def test_tar_energia_2027_starts_on_1_january(
+    option: Option, last_2026: TarTable, first_2027: TarTable
+) -> None:
+    """Diretiva ERSE 7/2026, BTN <=20.7 kVA: in force from 2027-01-01."""
+    assert tar_energia_for(date(2026, 12, 31), option=option) == last_2026
+    assert tar_energia_for(date(2027, 1, 1), option=option) == first_2027
+
+
+def test_tar_potencia_2027_starts_on_1_january() -> None:
+    """The 4.6 kVA daily term changes on the same date as the energia."""
+    assert tar_potencia_for(date(2025, 9, 1)) == 0.2291
+    assert tar_potencia_for(date(2026, 12, 31)) == 0.2291
+    assert tar_potencia_for(date(2027, 1, 1)) == 0.2157
+
+
+def test_price_changes_tar_across_new_year() -> None:
+    """Same OMIE, same ponta hour: only the TAR moves the price."""
+    p_2026 = price(50.0, datetime(2026, 12, 30, 10, 0))  # Wed, winter ponta
+    p_2027 = price(50.0, datetime(2027, 1, 6, 10, 0))  # Wed, winter ponta
+    assert p_2026 - p_2027 == pytest.approx(0.2452 - 0.1658)
 
 
 def test_tar_tables_version_independently_of_calendar() -> None:
     """
-    A 2027 TAR row is a data addition touching no calendar code.
+    A new TAR row is a data addition touching no calendar code.
 
     TAR values and hour spans move on independent effective-date axes:
     extending TAR_TABLES changes no calendar lookup, and the calendar
     keeps exactly one span table while TAR grows.
     """
-    tar_2027 = {"ponta": 0.2500, "cheias": 0.0420, "vazio": 0.0160}
-    tables = (*TAR_TABLES, (date(2027, 1, 1), tar_2027))
+    tar_2028 = {"ponta": 0.2500, "cheias": 0.0420, "vazio": 0.0160}
+    tables = (*TAR_TABLES, (date(2028, 1, 1), tar_2028))
     # Historical policy picks per effective date...
     assert (
-        tar_energia_for(date(2027, 2, 1), tables=tables, policy="historical")
-        == tar_2027
+        tar_energia_for(date(2028, 2, 1), tables=tables, policy="historical")
+        == tar_2028
     )
     assert (
         tar_energia_for(date(2026, 6, 1), tables=tables, policy="historical")
         == TAR_ENERGIA_2026
     )
     # ...forward policy picks the newest for any date...
-    assert tar_energia_for(date(2025, 9, 1), tables=tables) == tar_2027
+    assert (
+        tar_energia_for(date(2025, 9, 1), tables=tables, policy="forward") == tar_2028
+    )
     # ...and the calendar axis is untouched by the wider TAR tables.
     assert len(CALENDARS) == 1
     assert period(datetime(2026, 7, 15, 10, 0)) == "ponta"

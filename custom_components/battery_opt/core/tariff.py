@@ -40,6 +40,7 @@ from .prices import (
     TarTable,
     price,
     tar_energia_for,
+    tar_potencia_for,
 )
 
 if TYPE_CHECKING:
@@ -54,7 +55,8 @@ PriceGroup = Literal["simples", "vazio", "fora_de_vazio", "cheias", "ponta"]
 
 # EDP Indexada's daily fixed term: K3 plus TAR potência at 4.60 kVA
 # (docs/tariff-reference.md §1-2). TAR potência does not vary with the
-# tariff option, so this is the same for every Indexada option.
+# tariff option, so this is the same for every Indexada option. This is
+# the 2026 value; `Tariff.fixed_eur_on` gives the one for a date.
 INDEXADA_DAILY_FIXED_EUR = K3 + TAR_POTENCIA_2026
 
 _DEFAULT_K1: dict[Pricing, float | None] = {
@@ -164,6 +166,18 @@ class Tariff:
         if self.energy_by_period is not None:
             return self.energy_by_period
         return tar_energia_for(on, option=self.option)
+
+    def fixed_eur_on(self, on: date) -> float:
+        """
+        Daily fixed term (EUR/day, excl. VAT) on a date.
+
+        An indexed tariff left at `INDEXADA_DAILY_FIXED_EUR` pays K3
+        plus the TAR potência in force. Any other value is the
+        contract's own and does not move with the TAR.
+        """
+        if self.indexed and self.daily_fixed_eur == INDEXADA_DAILY_FIXED_EUR:
+            return K3 + tar_potencia_for(on)
+        return self.daily_fixed_eur
 
     # --- prices ---------------------------------------------------------
 

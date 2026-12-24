@@ -18,14 +18,15 @@ kWh/30 days makes it a billing-window computation, not a per-quarter
 one — revisit alongside Task 13's invoice reconciliation, which needs
 that logic anyway (docs/plan.md's Phase 3 note).
 
-`fixed_eur` (K3 + TAR_POTENCIA_2026, EUR/day) is a uniform constant
-that never changes the optimum (spec §4) — it is added once per day,
-here, for reporting only.
+`fixed_eur` (K3 + the TAR potência in force, EUR/day) is uniform over
+a day and never changes the optimum (spec §4) — it is added once per
+day, here, for reporting only.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.core import callback
@@ -38,6 +39,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
 from .core.prices import K3, TAR_POTENCIA_2026
+from .core.tariff import DEFAULT_TARIFF
 from .readings import energy_kwh
 
 if TYPE_CHECKING:
@@ -119,17 +121,18 @@ class CostTracker:
         entity_id: str,
         get_price_eur_kwh: Callable[[], float | None],
         on_change: Callable[[], None] | None = None,
-        fixed_eur_per_day: float = FIXED_EUR_PER_DAY,
+        fixed_eur_on: Callable[[date], float] = DEFAULT_TARIFF.fixed_eur_on,
     ) -> None:
         """
         Bind to the meter entity and the coordinator's price lookup.
 
-        `fixed_eur_per_day` is the contract's daily fixed term
-        (ADR-0012: `Tariff.daily_fixed_eur`); the default is EDP
-        Indexada's K3 + TAR potência.
+        `fixed_eur_on` gives the contract's daily fixed term for a date
+        (ADR-0012: `Tariff.fixed_eur_on`), looked up again each new day
+        because the TAR potência changes on 1 January; the default is
+        EDP Indexada's K3 + TAR potência.
         """
         self.hass = hass
-        self._fixed_eur_per_day = fixed_eur_per_day
+        self._fixed_eur_on = fixed_eur_on
         self.entity_id = entity_id
         self._get_price_eur_kwh = get_price_eur_kwh
         self._on_change = on_change or (lambda: None)
@@ -153,7 +156,7 @@ class CostTracker:
         )
         # The fixed term follows the ACTIVE contract, even on a day
         # restored from before a tariff change.
-        self.state.fixed_eur = self._fixed_eur_per_day
+        self.state.fixed_eur = self._fixed_eur_on(date.fromisoformat(today))
         current = self.hass.states.get(self.entity_id)
         if current is not None:
             self._last_energy_kwh = energy_kwh(current)
@@ -166,7 +169,7 @@ class CostTracker:
         )
 
     def _new_day(self, day: str) -> CostToday:
-        return CostToday(day=day, fixed_eur=self._fixed_eur_per_day)
+        return CostToday(day=day, fixed_eur=self._fixed_eur_on(date.fromisoformat(day)))
 
     def async_stop(self) -> None:
         """Unsubscribe both listeners."""

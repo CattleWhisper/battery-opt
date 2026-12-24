@@ -784,7 +784,7 @@ class CostTodaySensor(CoordinatorEntity["BatteryOptCoordinator"], SensorEntity):
     = Sigma(grid-import energy delta x delivered price at that
     instant, tracked from CONF_GRID_ENERGY_SENSOR state changes; a
     negative delta from a meter reset counts as 0), plus the fixed
-    K3 + TAR_POTENCIA_2026 EUR/day term. VAT is excluded — the reduced
+    K3 + TAR potência EUR/day term of that date. VAT is excluded — the reduced
     rate on the first 200 kWh/30 days makes it a billing-window
     computation, not a per-quarter one; revisit alongside Task 13's
     invoice reconciliation. Unavailable without a configured meter.
@@ -812,7 +812,7 @@ class CostTodaySensor(CoordinatorEntity["BatteryOptCoordinator"], SensorEntity):
                 entity_id,
                 coordinator.current_price_eur_kwh,
                 on_change=self.async_write_ha_state,
-                fixed_eur_per_day=coordinator.tariff.daily_fixed_eur,
+                fixed_eur_on=coordinator.tariff.fixed_eur_on,
             )
             if entity_id
             else None

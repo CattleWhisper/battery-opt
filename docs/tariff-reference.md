@@ -29,6 +29,28 @@ Period names (`ponta`, `cheias`, `vazio`) are kept in Portuguese throughout: the
 
 Does not vary with the tariff option. Constant — outside the optimisation.
 
+### TAR 2027 (in force from 2027-01-01)
+
+BTN ≤20.7 kVA, excl. VAT. Energia in €/kWh, potência in €/day.
+
+| Option | Period | 2026 | 2027 |
+|---|---|---|---|
+| Simples | — | 0.0607 | 0.0457 |
+| Bi-horária | Fora de vazio | 0.0835 | 0.0609 |
+| Bi-horária | Vazio | 0.0158 | 0.0150 |
+| **Tri-horária** | **Ponta** | 0.2452 | **0.1658** |
+| **Tri-horária** | **Cheias** | 0.0412 | **0.0333** |
+| **Tri-horária** | **Vazio** | 0.0158 | **0.0150** |
+| Potência 4.60 kVA | — | 0.2291 | 0.2157 |
+
+**Ponta–vazio spread: €0.1508/kWh**, down from €0.2294.
+
+Source: Diretiva ERSE 7/2026, table "Tarifa de Acesso às Redes em BTN
+(≤20,7 kVA)", <https://www.erse.pt/media/m12pdhw4/diretiva-erse-7-2026-tep-se-2027.pdf>.
+Read on 2026-12-24, approved on 2026-12-15 and still awaiting
+publication in Diário da República. The period hours do not change on
+this date (§3).
+
 ---
 
 ## 2. EDP Indexed Formula

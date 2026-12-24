@@ -10,7 +10,7 @@ A Home Assistant integration that plans and executes charging and discharging of
 
 **What is being arbitraged is not the electricity market — it is the regulated network tariff (TAR).**
 
-This is the single most important fact in the domain. The ponta TAR (€0.2452/kWh) is **15.5×** the vazio TAR (€0.0158/kWh) and is set annually by ERSE. The market component (OMIE) is volatile and, in 9 of the 12 months analysed, works *against* us — in June 2026 energy during ponta cost less than a tenth of energy during vazio. Arbitrage remains profitable because the TAR dominates.
+This is the single most important fact in the domain. The ponta TAR (€0.2452/kWh) is **15.5×** the vazio TAR (€0.0158/kWh) and is set annually by ERSE (from 2027-01-01: €0.1658 and €0.0150, 11×). The market component (OMIE) is volatile and, in 9 of the 12 months analysed, works *against* us — in June 2026 energy during ponta cost less than a tenth of energy during vazio. Arbitrage remains profitable because the TAR dominates.
 
 Practical consequence: **any strategy that ignores the TAR and follows OMIE prices is wrong.**
 
@@ -68,6 +68,16 @@ VAT = 1.23  # uniform multiplier; reporting only
 TAR_SIMPLES = 0.0607
 TAR_BI_FORA_DE_VAZIO = 0.0835
 TAR_BI_VAZIO = 0.0158
+
+# --- TAR, ERSE 2027, in force from 2027-01-01 (tariff-reference §1) ---
+# The code picks the table by date; 2026 stays for earlier dates.
+TAR_PONTA_2027 = 0.1658
+TAR_CHEIAS_2027 = 0.0333
+TAR_VAZIO_2027 = 0.0150
+TAR_POTENCIA_2027 = 0.2157  # EUR/day @ 4.6 kVA
+TAR_SIMPLES_2027 = 0.0457
+TAR_BI_FORA_DE_VAZIO_2027 = 0.0609
+TAR_BI_VAZIO_2027 = 0.0150
 
 # --- Battery: Marstek Venus E 3.0 ---
 CAP_NOMINAL = 5.12  # kWh

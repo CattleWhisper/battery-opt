@@ -26,6 +26,7 @@ from custom_components.battery_opt.const import (
 from custom_components.battery_opt.cost import FIXED_EUR_PER_DAY
 
 if TYPE_CHECKING:
+    from freezegun.api import FrozenDateTimeFactory
     from homeassistant.core import HomeAssistant
 
 PARAMETERS = {
@@ -54,8 +55,11 @@ async def test_unavailable_without_grid_energy_sensor(hass: HomeAssistant) -> No
     assert state.state == "unavailable"
 
 
-async def test_fixed_term_alone_before_any_energy(hass: HomeAssistant) -> None:
+async def test_fixed_term_alone_before_any_energy(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
     """With a meter but zero consumption, cost equals the fixed term."""
+    freezer.move_to("2026-07-15T12:00:00+00:00")
     _set_energy(hass, 50.0)
     entry = MockConfigEntry(
         domain=DOMAIN, data={**PARAMETERS, CONF_GRID_ENERGY_SENSOR: METER_ENTITY}
@@ -73,12 +77,33 @@ async def test_fixed_term_alone_before_any_energy(hass: HomeAssistant) -> None:
     assert float(state.attributes["energy_today_kwh"]) == pytest.approx(0.0)
 
 
-async def test_energy_delta_updates_the_sensor_state(hass: HomeAssistant) -> None:
+async def test_fixed_term_uses_the_2027_tar_potencia(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """The default Indexada contract bills K3 + 0.2157 from 2027-01-01."""
+    freezer.move_to("2027-01-04T12:00:00+00:00")
+    _set_energy(hass, 50.0)
+    entry = MockConfigEntry(
+        domain=DOMAIN, data={**PARAMETERS, CONF_GRID_ENERGY_SENSOR: METER_ENTITY}
+    )
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    state = hass.states.get("sensor.battery_opt_cost_today")
+    assert state is not None
+    assert float(state.attributes["fixed_eur"]) == pytest.approx(0.1171 + 0.2157)
+
+
+async def test_energy_delta_updates_the_sensor_state(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
     """
     A meter delta with no priced quarter still updates energy_today_kwh.
 
     OMIE isn't registered in this test, so cost stays at the fixed term.
     """
+    freezer.move_to("2026-07-15T12:00:00+00:00")
     _set_energy(hass, 50.0)
     entry = MockConfigEntry(
         domain=DOMAIN, data={**PARAMETERS, CONF_GRID_ENERGY_SENSOR: METER_ENTITY}

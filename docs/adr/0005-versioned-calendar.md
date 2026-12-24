@@ -37,3 +37,9 @@ def period(dt: datetime) -> Period:
 - When the 2027 table is published, expected totals must be recomputed and the test deliberately updated — which is the intended safeguard.
 - Economics should **improve** with the reform: ponta comes to coincide with the OMIE peak, so the energy component stops working against the TAR.
 - **Hour spans and TAR values are versioned on independent axes** (Checkpoint A review). ERSE revises TAR values annually (+3.5% BTN 2025→2026) on a different cadence from period-hour reforms, so `calendar.CALENDARS` (spans, effective 2025-01-01) and `prices.TAR_TABLES` (values, 2026 table) each carry their own effective dates. `TAR_POLICY = "forward"` applies the current TAR table to all dates: the backtest estimates forward economics under the target tariff, not a reconstruction of historical bills; a `"historical"` per-date lookup exists for reconciliation work.
+
+## Amendment (2026-12-24): TAR looked up by date
+
+`TAR_POLICY` changes from `"forward"` to `"in_force"`. "Latest table for every date" was harmless while 2026 was the only row; with the 2027 row it would have priced December 2026 at 2027 values. `"in_force"` picks the table in force on each date, and dates before the first table use the first one, so the 2025–26 backtest is still priced under the 2026 TAR and its results do not change. `"forward"` and `"historical"` remain available by name.
+
+TAR potência is versioned the same way (`TAR_POTENCIA_TABLE`), and the Indexada daily fixed term follows it (`Tariff.fixed_eur_on`). The hour spans (`CALENDARS`, `DAILY_CALENDARS`) are untouched.

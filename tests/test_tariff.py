@@ -212,3 +212,25 @@ def test_rates_rank_fixa_by_contract_and_indexed_by_tar() -> None:
     fixa = Tariff(pricing="fixa", option="bi", energy_by_period=bi_table(0.09, 0.19))
     assert fixa.rates(SUMMER_MONDAY) == bi_table(0.09, 0.19)
     assert DEFAULT_TARIFF.rates(SUMMER_MONDAY) == TAR_ENERGIA_2026
+
+
+@pytest.mark.parametrize("pricing", ["indexada_horaria", "indexada_media"])
+def test_indexada_fixed_term_follows_the_tar_potencia(pricing: str) -> None:
+    """K3 + the TAR potência in force: 0.3462 in 2026, 0.3328 in 2027."""
+    tariff = Tariff(pricing=pricing, option="tri")  # type: ignore[arg-type]
+    assert tariff.fixed_eur_on(date(2026, 12, 31)) == pytest.approx(0.1171 + 0.2291)
+    assert tariff.fixed_eur_on(date(2027, 1, 1)) == pytest.approx(0.1171 + 0.2157)
+
+
+def test_contract_fixed_terms_do_not_follow_the_tar() -> None:
+    """A fixa term, or an Indexada term set by hand, is the contract's own."""
+    fixa = Tariff(
+        pricing="fixa",
+        option="simples",
+        energy_by_period=flat_table(0.14),
+        daily_fixed_eur=0.4347,
+    )
+    credit = Tariff(pricing="indexada_horaria", option="bi", daily_fixed_eur=0.1235)
+    for day in (date(2026, 12, 31), date(2027, 1, 1)):
+        assert fixa.fixed_eur_on(day) == 0.4347
+        assert credit.fixed_eur_on(day) == 0.1235
