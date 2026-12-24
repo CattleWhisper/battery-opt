@@ -20,7 +20,10 @@ from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 
 from custom_components.battery_opt.archive import async_archive_day
 from custom_components.battery_opt.const import (
@@ -253,6 +256,15 @@ async def test_best_periods_sensor_points_at_the_next_window(
     # The sensor and the service agree — one ranking, two faces.
     response = await _get_best_periods(hass, {})
     assert response["periods"] == periods
+
+    # Once today's stretch has ended, the state moves on to tomorrow's.
+    freezer.move_to("2026-01-14T16:15:00+00:00")
+    async_fire_time_changed(hass, dt_util.utcnow())
+    await hass.async_block_till_done()
+    state = hass.states.get("sensor.battery_opt_best_periods")
+    tomorrow_start = state.attributes["tomorrow_periods"][0]["start"]
+    assert tomorrow_start.startswith("2026-01-15")
+    assert state.state == tomorrow_start
 
 
 async def test_best_periods_sensor_without_tomorrow(

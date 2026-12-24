@@ -439,12 +439,17 @@ def test_edp_indexada_entries_carry_the_sourced_fixed_term(path: Path) -> None:
     edp_indexada = [
         entry
         for entry in data["tariff"]
-        if entry.get("pricing") == "indexada"
+        if str(entry.get("pricing", "")).startswith("indexada")
         and not {"k1", "k2", "perdas"} & set(entry)
     ]
+    assert {entry["pricing"] for entry in edp_indexada} >= {"indexada_media"}
+    # The EUR 100 campaign pays the credit through the fixed term: over
+    # the first year, EUR 100 incl. VAT a day less.
+    credit_eur_day = 100.0 / 1.23 / 365
     for entry in edp_indexada:
+        credit = credit_eur_day if "credito 100 EUR" in entry["name"] else 0.0
         assert entry["fixed_eur_day"] == pytest.approx(
-            INDEXADA_DAILY_FIXED_EUR, abs=5e-5
+            INDEXADA_DAILY_FIXED_EUR - credit, abs=5e-5
         ), entry["name"]
     assert pytest.approx(K3 + TAR_POTENCIA_2026) == INDEXADA_DAILY_FIXED_EUR
 

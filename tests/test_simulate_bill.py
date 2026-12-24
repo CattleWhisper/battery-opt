@@ -22,6 +22,7 @@ import pytest
 
 from backtest.simulate_bill import (
     TAR_ENERGIA_SIMPLES,
+    Totals,
     load_meter,
     load_prices,
     main,
@@ -31,8 +32,10 @@ from backtest.simulate_bill import (
 from custom_components.battery_opt.core.prices import (
     K1_HORARIA,
     K2,
+    K3,
     PERDAS,
     TAR_ENERGIA_2026,
+    TAR_POTENCIA_2026,
     price,
 )
 
@@ -241,3 +244,63 @@ def test_tri_horaria_beats_simples_on_tar_for_a_low_ponta_profile() -> None:
     tar_simples = total * TAR_ENERGIA_SIMPLES
     assert tar_tri < tar_simples
     assert tar_simples - tar_tri == pytest.approx(16.1, abs=0.2)
+
+
+def _figure(text: str, label: str) -> float:
+    """Return the number printed on the report line starting with `label`."""
+    line = next(ln for ln in text.splitlines() if ln.strip().startswith(label))
+    return float(line.replace("EUR/MWh", "").replace("EUR", "").split()[-1])
+
+
+def _replayed(tmp_path: Path, omie_eur_mwh: float = 100.0) -> Totals:
+    meter = tmp_path / "meter.csv"
+    _write_meter(meter, _flat_day(0.26))
+    _write_prices(tmp_path / "prices", omie_eur_mwh, days=2)
+    return replay(load_meter(meter), load_prices(tmp_path / "prices"), None, None)
+
+
+def test_the_printed_breakeven_is_the_one_that_evens_the_tariffs(
+    tmp_path: Path,
+) -> None:
+    """The line the owner reads, not a copy of its formula in the test."""
+    totals = _replayed(tmp_path)
+    printed = _figure(report(totals, SIMPLES_RATE, with_vat=False), "Break-even OMIE")
+    assert printed == pytest.approx(
+        _breakeven_omie(dict(totals.kwh_by_period)), abs=0.006
+    )
+
+
+def test_the_full_bill_adds_fixed_terms_and_both_vat_rates(tmp_path: Path) -> None:
+    """6% on the first 200 kWh per 30 days, 23% on the rest and the fixed terms."""
+    totals = _replayed(tmp_path)
+    days = len(totals.days)
+    reduced_kwh = 200.0 * days / 30
+    assert 0 < reduced_kwh < totals.kwh  # both VAT bands are in play
+    fixed = (K3 + TAR_POTENCIA_2026) * days
+    text = report(totals, SIMPLES_RATE, with_vat=True)
+    for label, energy in (
+        ("Simples", totals.kwh * SIMPLES_RATE),
+        ("Indexada", totals.indexada_eur),
+    ):
+        rate = energy / totals.kwh
+        expected = (
+            reduced_kwh * rate * 1.06
+            + (totals.kwh - reduced_kwh) * rate * 1.23
+            + fixed * 1.23
+        )
+        assert _figure(text, f"{label:<8} total") == pytest.approx(expected, abs=0.006)
+
+
+def test_the_window_keeps_only_its_own_days(tmp_path: Path) -> None:
+    """--from/--to: a reading outside the window is neither side's."""
+    meter = tmp_path / "meter.csv"
+    two_days = [(DAY + timedelta(minutes=15 * q), 0.26 * q) for q in range(2 * 96)]
+    _write_meter(meter, two_days)
+    _write_prices(tmp_path / "prices", 100.0, days=2)
+    archive = load_prices(tmp_path / "prices")
+    second = (DAY + timedelta(days=1)).date()
+    everything = replay(load_meter(meter), archive, None, None)
+    windowed = replay(load_meter(meter), archive, second, second)
+    assert windowed.days == {second}
+    assert windowed.kwh == pytest.approx(96 * 0.26)
+    assert everything.kwh == pytest.approx(191 * 0.26)

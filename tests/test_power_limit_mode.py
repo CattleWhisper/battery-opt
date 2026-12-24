@@ -22,6 +22,7 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
     async_mock_service,
     mock_restore_cache,
+    mock_restore_cache_with_extra_data,
 )
 
 from custom_components.battery_opt.const import DOMAIN
@@ -357,3 +358,37 @@ async def test_charge_loop_failures_reach_healthy(
         hass.states.async_set("sensor.grid_power", watts)
         await hass.async_block_till_done()
     assert executor.healthy is False
+
+
+async def test_the_limit_value_survives_a_restart(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A limit set to 3 kW must not come back as the default."""
+    freezer.move_to(WINTER_THURSDAY)
+    stored = {
+        "native_max_value": 6900.0,
+        "native_min_value": 500.0,
+        "native_step": 50.0,
+        "native_unit_of_measurement": "W",
+        "native_value": 3000.0,
+    }
+    mock_restore_cache_with_extra_data(hass, [(State(LIMIT, "3000"), stored)])
+    entry = await _setup(hass)
+    assert entry.runtime_data.power_limiter.limit_w == 3000.0
+    assert float(hass.states.get(LIMIT).state) == 3000.0
+
+
+@pytest.mark.parametrize(
+    ("switch", "target"),
+    [("executor_actuation", "executor"), ("charge_loop_actuation", "charge_loop")],
+)
+async def test_an_actuation_gate_switched_off_stays_off_after_a_restart(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, switch: str, target: str
+) -> None:
+    """The owner took the battery out of our hands: a restart keeps it so."""
+    freezer.move_to(WINTER_THURSDAY)
+    entity_id = f"switch.battery_opt_{switch}"
+    mock_restore_cache(hass, [State(entity_id, "off")])
+    entry = await _setup(hass)
+    assert hass.states.get(entity_id).state == "off"
+    assert getattr(entry.runtime_data, target).actuation_enabled is False

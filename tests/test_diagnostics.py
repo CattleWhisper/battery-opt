@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.battery_opt.const import (
@@ -52,6 +53,8 @@ async def test_diagnostics_returns_entry_and_coordinator_snapshot(
         "tariff_cycle": "semanal",
     }
     assert diagnostics["entry_options"] == {}
-    assert diagnostics["coordinator_data"] is not None
+    assert diagnostics["subentries"] == {}
+    assert diagnostics["coordinator_data"] == entry.runtime_data.coordinator.data
+    assert diagnostics["coordinator_data"]["plan_date"] == dt_util.now().date()
     assert "prices_ok" in diagnostics["coordinator_data"]
     assert "plan_charge_w" in diagnostics["coordinator_data"]

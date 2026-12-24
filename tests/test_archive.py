@@ -181,3 +181,23 @@ async def test_recent_load_days_round_trips_none_gaps(hass: HomeAssistant) -> No
     assert samples[0].load_w[10] is None
     assert samples[0].load_w[0] == pytest.approx(1000.0)
     assert len(samples[0].load_w) == 96
+
+
+async def test_recent_prices_leave_out_days_priced_under_another_contract(
+    hass: HomeAssistant,
+) -> None:
+    """After a change of tariff the old days are no reference for the new one."""
+    series = _series(padded=False, price_eur_kwh=0.10, omie_eur_mwh=1.0)
+    await async_archive_day(hass, DAY - timedelta(days=1), series, "fixa/simples/-")
+    await async_archive_day(hass, DAY - timedelta(days=2), series)
+
+    own = await async_recent_delivered_prices(hass, DAY, lookback_days=7)
+    other = await async_recent_delivered_prices(
+        hass, DAY, lookback_days=7, tariff_key="fixa/simples/-"
+    )
+    assert len(own) == 96
+    assert len(other) == 96
+    nobody = await async_recent_delivered_prices(
+        hass, DAY, lookback_days=7, tariff_key="fixa/bi/diario"
+    )
+    assert nobody == []

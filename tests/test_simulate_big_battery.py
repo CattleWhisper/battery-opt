@@ -29,6 +29,7 @@ from backtest.simulate_big_battery import (
     report,
     run,
     select_charge_quarters,
+    select_discharge_quarters,
     simulate_day,
     tariff_prices,
 )
@@ -129,6 +130,13 @@ def test_load_in_a_cheap_quarter_is_bought_not_discharged() -> None:
     non_charge = QUARTERS_PER_DAY - result.charge_quarters
     # Everything the battery served came from non-charge quarters.
     assert result.discharged_kwh <= non_charge * (24.0 / QUARTERS_PER_DAY) + 1e-9
+    # And a pack too small for the whole day goes to the dearest ones:
+    # three price levels, energy for 16 quarters, the dear block is 32.
+    load = _flat_load(24.0)
+    prices = [CHEAP] * 32 + [0.20] * 32 + [DEAR] * 32
+    spent_on = select_discharge_quarters(load, prices, set(range(16)), 4.0)
+    assert len(spent_on) == 16
+    assert min(spent_on) >= 64
 
 
 def test_every_kwh_is_priced_at_its_own_quarter() -> None:
@@ -141,6 +149,11 @@ def test_every_kwh_is_priced_at_its_own_quarter() -> None:
     result = simulate_day(DAY, _flat_load(24.0), [CHEAP] * QUARTERS_PER_DAY, SPEC)
     assert result.avg_import_price == pytest.approx(CHEAP)
     assert result.cost_eur == pytest.approx(result.grid_kwh * CHEAP)
+    # Two prices and a load that sits in the cheap one: 16 kWh cheap
+    # and 8 kWh dear cost 4.00, not 24 kWh at the day's mean price.
+    load = [0.5] * 32 + [0.125] * 64
+    no_pack = simulate_day(DAY, load, _prices(32), BatterySpec(capacity_kwh=0.0))
+    assert no_pack.cost_eur == pytest.approx(16 * CHEAP + 8 * DEAR)
 
 
 def test_state_of_charge_chains_across_days() -> None:

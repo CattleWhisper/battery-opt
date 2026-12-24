@@ -413,8 +413,13 @@ def test_invalidate_replays_the_same_state() -> None:
 
 
 def test_entities_still_loading_are_not_counted_as_failures() -> None:
-    """At startup the battery's integration may load after this one."""
-    hass = _hass({"select.marstek_force_mode": None})
+    """
+    At startup the battery's integration may load after this one.
+
+    The missing entity is the FIRST one written: a write that succeeds
+    before it would reset the count and hide a miscount.
+    """
+    hass = _hass({"switch.marstek_rs485_control_mode": None})
     hass.is_running = False
     driver = MarstekDriver(hass, ENTITIES)
     for _ in range(5):
