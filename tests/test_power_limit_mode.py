@@ -8,13 +8,16 @@ its sensors and the anti-feed cap are configured.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 import pytest
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import State
+from homeassistant.helpers.entity_component import async_update_entity
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
+    async_fire_time_changed,
     async_mock_service,
     mock_restore_cache,
 )
@@ -28,6 +31,7 @@ if TYPE_CHECKING:
 SWITCH = "switch.battery_opt_power_limit_mode"
 LIMIT = "number.battery_opt_power_limit"
 SUPPORT = "sensor.battery_opt_power_limit_support"
+WRITES = "sensor.battery_opt_discharge_cap_writes_today"
 CAP = "number.marstek_max_discharge_power"
 # Lisbon == UTC in January.
 WINTER_THURSDAY = "2026-01-15T08:00:00+00:00"
@@ -97,7 +101,7 @@ def _values(calls: list[ServiceCall], entity_id: str) -> list[float]:
 async def test_the_meter_drives_support_and_charging(
     hass: HomeAssistant, freezer: FrozenDateTimeFactory
 ) -> None:
-    """4.3 kW at a 3 kW limit caps anti-feed at 1.3 kW; 1 kW charges."""
+    """4.3 kW at a 3 kW limit caps anti-feed at 1.5 kW; 1 kW charges."""
     freezer.move_to(WINTER_THURSDAY)
     entry = await _setup(hass)
     _enabled_at_3_kw(entry)
@@ -115,7 +119,7 @@ async def test_the_meter_drives_support_and_charging(
     hass.states.async_set("sensor.marstek_power", "-2000")
     hass.states.async_set("sensor.grid_power", "6300")
     await hass.async_block_till_done()
-    assert _values(numbers, CAP) == [1300.0]
+    assert _values(numbers, CAP) == [1500.0]
     assert selects[-1].data["option"] == "anti_feed"
     assert entry.runtime_data.executor.last_action == "discharge"
 
@@ -134,7 +138,7 @@ async def test_a_battery_sensor_silent_at_zero_keeps_the_mode_working(
     async_mock_service(hass, "switch", "turn_off")
     hass.states.async_set("sensor.grid_power", "4300")
     await hass.async_block_till_done()
-    assert _values(numbers, CAP) == [1300.0]
+    assert _values(numbers, CAP) == [1500.0]
     assert entry.runtime_data.power_limiter.fallback is False
 
 
@@ -161,6 +165,71 @@ async def test_the_entities_control_the_limiter(
     assert limiter.enabled is False
 
 
+async def _polled(hass: HomeAssistant, entity_id: str) -> str:
+    await async_update_entity(hass, entity_id)
+    return hass.states.get(entity_id).state
+
+
+async def test_cap_writes_are_counted_per_day(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """One write today; midnight starts again from zero."""
+    freezer.move_to(WINTER_THURSDAY)
+    entry = await _setup(hass)
+    _enabled_at_3_kw(entry)
+    for domain, service in (
+        ("number", "set_value"),
+        ("select", "select_option"),
+        ("switch", "turn_on"),
+        ("switch", "turn_off"),
+        # The meter is silent until midnight, which the mode reports.
+        ("persistent_notification", "create"),
+    ):
+        async_mock_service(hass, domain, service)
+    assert await _polled(hass, WRITES) == "0"
+    hass.states.async_set("sensor.grid_power", "4300")
+    await hass.async_block_till_done()
+    assert await _polled(hass, WRITES) == "1"
+
+    freezer.move_to("2026-01-16T00:00:00+00:00")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get(WRITES).state == "0"
+
+
+@pytest.mark.parametrize(
+    ("last_updated", "expected"),
+    [("2026-01-15T07:00:00+00:00", "7"), ("2026-01-14T23:00:00+00:00", "0")],
+)
+async def test_the_write_count_survives_a_restart_on_the_same_day(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    last_updated: str,
+    expected: str,
+) -> None:
+    """Yesterday's count does not leak into today."""
+    freezer.move_to(WINTER_THURSDAY)
+    when = datetime.fromisoformat(last_updated)
+    mock_restore_cache(hass, [State(WRITES, "7", last_updated=when)])
+    await _setup(hass)
+    assert hass.states.get(WRITES).state == expected
+
+
+async def test_a_restart_with_the_mode_on_does_not_touch_the_cap(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Restarting used to lift the cap to 2500 W and lower it again."""
+    freezer.move_to(WINTER_THURSDAY)
+    mock_restore_cache(hass, [State(SWITCH, "on")])
+    entry = await _setup(hass)
+    hass.states.async_set(CAP, "1500")
+    numbers = async_mock_service(hass, "number", "set_value")
+    async_mock_service(hass, "select", "select_option")
+    async_mock_service(hass, "switch", "turn_on")
+    await entry.runtime_data.executor.tick(datetime(2026, 1, 15, 8, 0))
+    assert _values(numbers, CAP) == []
+
+
 async def test_the_mode_survives_a_restart(
     hass: HomeAssistant, freezer: FrozenDateTimeFactory
 ) -> None:
@@ -182,5 +251,5 @@ async def test_the_mode_is_absent_without_its_entities(
     freezer.move_to(WINTER_THURSDAY)
     entry = await _setup(hass, missing)
     assert entry.runtime_data.power_limiter is None
-    for entity_id in (SWITCH, LIMIT, SUPPORT):
+    for entity_id in (SWITCH, LIMIT, SUPPORT, WRITES):
         assert hass.states.get(entity_id) is None

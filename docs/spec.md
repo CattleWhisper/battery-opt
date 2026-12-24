@@ -478,7 +478,9 @@ Executed 2026-08-11 — all seven answered; full results register in
 planned CHARGE and HOLD quarters:
 
 - house over the limit → anti-feed with `max_discharge_power` (44003)
-  set to the excess, rounded up to 50 W. The cap is written first;
+  set to the excess, rounded up to 250 W. The cap is written first. It
+  rises at once and falls only to the highest need of the last 10
+  minutes, because the register may wear;
 - house under the limit → force-charge at `limit - house`, rounded down
   to 50 W; HOLD when that is under 100 W.
 

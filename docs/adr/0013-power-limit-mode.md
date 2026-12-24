@@ -23,7 +23,7 @@ W, default 4400) layer on top of whatever plan is active:
 
 | House load | Planned state | Battery |
 |---|---|---|
-| above the limit | CHARGE / HOLD | anti-feed, capped at the excess (50 W step, rounded up, device max 2500 W) |
+| above the limit | CHARGE / HOLD | anti-feed, capped at the excess (250 W step, rounded up, device max 2500 W) |
 | below the limit | CHARGE / HOLD | charges at `limit - house` (rounded down); HOLD under 100 W |
 | any | DISCHARGE | planned full anti-feed, uncapped |
 
@@ -36,7 +36,15 @@ W, default 4400) layer on top of whatever plan is active:
   to charging too, replacing the 4400 W ceiling while the mode is on.
 - **Trailing 60 s peak.** Both directions use the highest house load
   of the last 60 s: support rises at once and falls slowly, charging
-  falls at once and rises slowly. This also limits register writes.
+  falls at once and rises slowly.
+- **Few writes to 44003** (amended 2026-12-24, owner's concern about
+  flash wear). The cap moves in 250 W steps, rises at once and falls
+  only to the highest need of the last 10 minutes. While the mode is on
+  it is lifted to 2500 W only for a planned discharge, not for a charge,
+  a hold, a sensor loss or a restart. In a 6 h simulation (car, hob,
+  noise) writes fell from 158-188 to 9-14. The cost is battery energy:
+  0.2-1.0 kWh more discharged in those runs.
+  `sensor.battery_opt_discharge_cap_writes_today` counts them.
 - **House load = grid import - battery charge.** The battery sensor
   polls slower than the meter. Until it reports after a command (plus
   a 5 s ramp), the load is taken at its lower bound, so the battery's
@@ -57,7 +65,7 @@ W, default 4400) layer on top of whatever plan is active:
 - The switch exists only when the grid meter and every battery's power
   sensor and `max_discharge_power` entity are configured. From then on
   the integration owns that entity and restores 2500 W when the mode
-  does not need a cap.
+  is switched off.
 
 ## Consequences
 
@@ -69,14 +77,18 @@ W, default 4400) layer on top of whatever plan is active:
   sensor reports it as `shortfall_w`.
 - Reaction takes seconds (meter period plus Modbus), so short spikes
   still pass the limit.
-- **Unverified on the device:** that anti-feed honours 44003, how fast
-  it follows, and whether 44003 is EEPROM-backed as the neighbouring
+- **Seen on the device (2026-12-24):** anti-feed honours 44003. With a
+  2300 W cap and a 3755 W house, the battery gave 2293 W and the meter
+  read 1446 W, for a 1500 W limit.
+- **Unverified on the device:** how fast it follows, and whether 44003 is EEPROM-backed as the neighbouring
   cutoffs are. See the bench list in `docs/validation-checklist.md`.
 
 ## Alternatives rejected
 
 - **Force-discharge setpoint (42021):** exports on a load drop and
-  runs on after a crash.
+  runs on after a crash. Reconsidered 2026-12-24, because it is
+  probably volatile like 42020 and would not wear flash: zero-export
+  outweighs that, and few writes solve most of it.
 - **Uncapped anti-feed above the limit:** safe and uses only proven
   registers, but spends the battery on the whole house. It is the
   fallback if the bench test shows 44003 is unsuitable.

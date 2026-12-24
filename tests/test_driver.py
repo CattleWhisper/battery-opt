@@ -323,6 +323,7 @@ def test_discharge_limit_never_rewrites_an_equal_value() -> None:
     asyncio.run(driver.set_discharge_limit(1300.0))
     asyncio.run(driver.set_discharge_limit(1300.0))
     assert _summary(hass) == [("number", "set_value", CAP, 1300.0)]
+    assert driver.discharge_limit_writes == 1
 
 
 def test_discharge_limit_is_retried_after_a_failed_write() -> None:
@@ -339,5 +340,7 @@ def test_discharge_limit_is_retried_after_a_failed_write() -> None:
 def test_discharge_limit_without_the_entity_is_a_no_op() -> None:
     """Installs that never configure the cap see no new writes."""
     hass = _hass()
-    asyncio.run(MarstekDriver(hass, ENTITIES).set_discharge_limit(1300.0))
+    driver = MarstekDriver(hass, ENTITIES)
+    asyncio.run(driver.set_discharge_limit(1300.0))
     assert hass.services.calls == []
+    assert driver.discharge_limit_writes == 0

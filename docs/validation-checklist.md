@@ -124,8 +124,8 @@ Supervised, battery between 40% and 80%, watching the meter.
       output takes to follow
 - [ ] Drop the house load below the cap: no export on the meter
 - [ ] Set it back to 2500 W, power-cycle the battery and read it again.
-      A value that survives suggests a persistent register: then watch
-      the number of writes per day
+      A value that survives suggests a persistent register. Either way,
+      note `sensor.battery_opt_discharge_cap_writes_today` for a week
 - [ ] Mode on, limit about 500 W above the idle load: switch on a 2 kW
       appliance. Import returns to the limit; note the seconds
 - [ ] Switch the appliance off: support ends after about a minute and

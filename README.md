@@ -113,12 +113,15 @@ each day), which is the best reason yet to configure one.
 
 **Power-limit mode (ADR-0013).** `switch.battery_opt_power_limit_mode`
 keeps grid import at `number.battery_opt_power_limit`. With a 3000 W
-limit and the house at 4300 W, the battery supplies 1300 W. Below the
+limit and the house at 4300 W, the battery supplies 1300 W, rounded up
+to a 250 W step (1500 W). Below the
 limit it charges from the spare power, whatever the price. It works on
 top of the current plan, **including UPS mode**, so peaks can use up the
 outage reserve. It needs the grid power sensor and, on every battery,
 the power sensor and the `max_discharge_power` number, which the
-integration then manages. The battery gives at most 2500 W, and short
+integration then manages. That register may wear with writes, so the
+cap changes rarely; `sensor.battery_opt_discharge_cap_writes_today`
+counts the changes. The battery gives at most 2500 W, and short
 spikes pass before it reacts. Run the bench list in
 `docs/validation-checklist.md` before relying on it.
 

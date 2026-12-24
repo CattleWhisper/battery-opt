@@ -28,6 +28,8 @@ Sensors for battery_opt (spec §8).
   VAT), variable (meter deltas x delivered price) plus the daily
   fixed terms (plan Task 13 pulled forward, decision 8). Unavailable
   without CONF_GRID_ENERGY_SENSOR configured.
+- sensor.battery_opt_discharge_cap_writes_today: register writes the
+  power-limit mode cost today (ADR-0013). Only with that mode.
 - sensor.battery_opt_realised_savings: today's realised saving from
   MEASURED battery flows (plan Task 13) — discharge value minus
   charge cost minus true wear, integrated from the battery power
@@ -45,9 +47,16 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.const import CURRENCY_EURO, PERCENTAGE, UnitOfEnergy, UnitOfPower
+from homeassistant.const import (
+    CURRENCY_EURO,
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfEnergy,
+    UnitOfPower,
+)
 from homeassistant.core import callback
 from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
@@ -88,7 +97,12 @@ async def async_setup_entry(
     """Create the plan, savings, price, load-MAE and cost sensors."""
     runtime = entry.runtime_data
     if runtime.power_limiter is not None:
-        async_add_entities([PowerLimitSensor(entry.entry_id, runtime.power_limiter)])
+        async_add_entities(
+            [
+                PowerLimitSensor(entry.entry_id, runtime.power_limiter),
+                CapWritesSensor(entry.entry_id, runtime.executor),
+            ]
+        )
     async_add_entities(
         [
             PlanSensor(
@@ -157,6 +171,57 @@ class PowerLimitSensor(SensorEntity):
             "limit_w": self._limiter.limit_w,
             "shortfall_w": self._limiter.shortfall_w,
         }
+
+
+class CapWritesSensor(SensorEntity, RestoreEntity):
+    """
+    Writes to `max_discharge_power` today (ADR-0013).
+
+    That register may be flash-backed: this shows the wear instead of
+    guessing it. Counts writes sent, on the most written battery.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Discharge cap writes today"
+    _attr_icon = "mdi:counter"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_native_unit_of_measurement = "writes"
+    _attr_should_poll = True
+
+    def __init__(self, entry_id: str, executor: BatteryOptExecutor) -> None:
+        """Bind to the executor, whose count starts at zero."""
+        self._attr_unique_id = f"{entry_id}_discharge_cap_writes_today"
+        self._attr_device_info = device_info_for(entry_id)
+        self._executor = executor
+        # Today's count is the executor's total plus this.
+        self._offset = 0
+
+    async def async_added_to_hass(self) -> None:
+        """Continue today's count after a restart; reset at midnight."""
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if (
+            last is not None
+            and last.state.isdecimal()
+            and dt_util.as_local(last.last_updated).date() == dt_util.now().date()
+        ):
+            self._offset = int(last.state)
+        self.async_on_remove(
+            async_track_time_change(
+                self.hass, self._on_midnight, hour=0, minute=0, second=0
+            )
+        )
+
+    @callback
+    def _on_midnight(self, _now: datetime) -> None:
+        self._offset = -self._executor.discharge_limit_writes
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self) -> int:
+        """Writes sent since local midnight."""
+        return self._executor.discharge_limit_writes + self._offset
 
 
 class QuarterHourMixin(SensorEntity):

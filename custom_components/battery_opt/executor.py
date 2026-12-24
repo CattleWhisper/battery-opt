@@ -423,7 +423,7 @@ class BatteryOptExecutor:
     async def _apply_plan(
         self, desired: Action, plan: Plan, params: BatteryParams, index: int
     ) -> None:
-        """Apply the planned state, with anti-feed uncapped."""
+        """Apply the planned state; a planned discharge runs uncapped."""
         if self.limit_charging and self._commanded_state == desired == "charge":
             await self._pause_charge()
         self._limit_command_w = None
@@ -445,10 +445,17 @@ class BatteryOptExecutor:
             self._commanded_state = desired
             if entry_w is not None:
                 self._on_charge_entry(entry_w)
-        if self.power_limiter is not None:
+        limiter = self.power_limiter
+        if limiter is not None and (desired == "discharge" or not limiter.enabled):
             # Last, so a support that just ended is stopped before its
-            # cap is lifted. The driver skips equal values.
-            await self._driver.set_discharge_limit(self.power_limiter.p_max_w)
+            # cap is lifted. With the mode on, a charge or hold leaves
+            # the cap for the next support: every write may wear flash.
+            await self._driver.set_discharge_limit(limiter.p_max_w)
+
+    @property
+    def discharge_limit_writes(self) -> int:
+        """Anti-feed cap writes sent since startup."""
+        return self._driver.discharge_limit_writes
 
     async def _apply_limit(self, decision: LimitDecision) -> None:
         """

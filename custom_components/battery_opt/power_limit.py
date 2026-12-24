@@ -13,6 +13,10 @@ One quantity drives both directions: the highest house load of the
 last `RELEASE_S` seconds. Support therefore rises at once and falls
 slowly, and charging falls at once and rises slowly.
 
+The cap's register may be flash-backed and wear out, so the cap moves
+in coarse steps and falls only after `CAP_RELEASE_S` of lower load. A
+cap above the excess costs some battery energy, never the limit.
+
 HA-free like the executor and the driver: readings are pushed in and
 the clock is injected.
 """
@@ -44,6 +48,8 @@ SETTLE_S = 30.0
 _COMMAND_TOLERANCE_W = 100.0
 MIN_CHARGE_W = 100.0
 _POWER_STEP_W = 50.0  # marstek_modbus number entities step in 50 W
+CAP_STEP_W = 250.0
+CAP_RELEASE_S = 600.0
 
 
 @dataclass(frozen=True)
@@ -84,6 +90,8 @@ class PowerLimiter:
         self.support_w = 0.0
         self.shortfall_w = 0.0
         self._loads: deque[tuple[float, float]] = deque()
+        # Falling peaks of the last CAP_RELEASE_S, the highest first.
+        self._cap_peaks: deque[tuple[float, float]] = deque()
         self._commands: deque[tuple[float, float]] = deque()
         self._last_command: tuple[float, float] | None = None
 
@@ -123,9 +131,15 @@ class PowerLimiter:
         charge_w = max(
             sample.battery_charge_w, *(watts for _, watts in self._commands), -math.inf
         )
-        self._loads.append((now, sample.grid_import_w - charge_w))
+        load_w = sample.grid_import_w - charge_w
+        self._loads.append((now, load_w))
         while self._loads[0][0] < now - RELEASE_S:
             self._loads.popleft()
+        while self._cap_peaks and self._cap_peaks[-1][1] <= load_w:
+            self._cap_peaks.pop()
+        self._cap_peaks.append((now, load_w))
+        while self._cap_peaks[0][0] < now - CAP_RELEASE_S:
+            self._cap_peaks.popleft()
         self.support_w = max(0.0, -sample.battery_charge_w)
         if not self._commands:
             self.shortfall_w = max(0.0, sample.grid_import_w - self.limit_w)
@@ -171,7 +185,8 @@ class PowerLimiter:
             return LimitDecision("discharge", self._p_max_w)
         spare_w = self.limit_w - house_w
         if spare_w < 0:
-            cap_w = math.ceil(-spare_w / _POWER_STEP_W) * _POWER_STEP_W
+            excess_w = self._cap_peaks[0][1] - self.limit_w
+            cap_w = math.ceil(excess_w / CAP_STEP_W) * CAP_STEP_W
             return LimitDecision("discharge", min(self._p_max_w, cap_w))
         charge_w = min(self._p_max_w, spare_w // _POWER_STEP_W * _POWER_STEP_W)
         if charge_w < MIN_CHARGE_W:

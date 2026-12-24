@@ -104,6 +104,9 @@ class MarstekEntities:
 class BatteryDriver(ABC):
     """What the executor needs from a battery (ADR-0006 states)."""
 
+    # Cap writes sent since startup: the register may wear (ADR-0013).
+    discharge_limit_writes: int = 0
+
     @abstractmethod
     async def set_state(
         self,
@@ -261,6 +264,7 @@ class MarstekDriver(BatteryDriver):
             except ValueError:
                 pass
         self._discharge_limit_w = None
+        self.discharge_limit_writes += 1
         await self._call(
             "number", "set_value", {"entity_id": entity_id, "value": watts}
         )
@@ -390,6 +394,11 @@ class FleetDriver(BatteryDriver):
         self._units = list(units)
         self._caps_kwh = list(caps_kwh)
         self._unit_max_w = unit_max_w
+
+    @property
+    def discharge_limit_writes(self) -> int:
+        """The most written unit's count: wear is per battery."""
+        return max(unit.discharge_limit_writes for unit in self._units)
 
     def _raise_worst(self, errors: list[DriverError]) -> None:
         if not errors:

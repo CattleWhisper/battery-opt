@@ -262,6 +262,14 @@ async def test_fleet_cap_never_adds_up_to_less_than_asked() -> None:
     assert single.calls == [("set_discharge_limit", 1300.0)]
 
 
+def test_fleet_reports_the_most_written_unit() -> None:
+    """Wear is per battery: a sum would overstate it."""
+    first, second = FakeDriver(), FakeDriver()
+    first.discharge_limit_writes, second.discharge_limit_writes = 3, 5
+    fleet = FleetDriver([first, second], [5.0, 7.0], unit_max_w=UNIT_MAX_W)
+    assert fleet.discharge_limit_writes == 5
+
+
 def test_limit_ready_needs_every_unit_complete() -> None:
     """One battery without a cap would serve the whole house."""
     full = {

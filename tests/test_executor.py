@@ -759,7 +759,7 @@ def test_excess_is_capped_before_anti_feed_engages(ups: bool) -> None:  # noqa: 
     _see(limiter, clock, 4300.0)
     asyncio.run(executor.tick(HOLD_AT))
     assert driver.calls == [
-        ("set_discharge_limit", 1300.0),
+        ("set_discharge_limit", 1500.0),
         ("set_state", ("discharge", None, None)),
     ]
     assert executor.last_action == "discharge"
@@ -818,6 +818,29 @@ def test_switching_off_stops_support_then_lifts_the_cap() -> None:
     asyncio.run(executor.tick(HOLD_AT))
     assert driver.calls[-2:] == [
         ("set_state", ("hold", None, None)),
+        ("set_discharge_limit", 2500.0),
+    ]
+
+
+def test_charging_and_sensor_loss_leave_the_cap_alone() -> None:
+    """The register wears: 2500 W returns only when something needs it."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver)
+    _see(limiter, clock, 4300.0)
+    asyncio.run(executor.tick(HOLD_AT))
+    clock[0] += 61
+    _see(limiter, clock, 1000.0)
+    asyncio.run(executor.tick(HOLD_AT))
+    limiter.observe(PowerSample(None, 0.0, clock[0], clock[0]))
+    assert limiter.decide("hold") is None
+    asyncio.run(executor.tick(HOLD_AT))
+    asyncio.run(executor.tick(CHARGE_AT))
+    caps = [value for name, value in driver.calls if name == "set_discharge_limit"]
+    assert caps == [1500.0]
+    # The plan's own discharge does need the full power, sensors or not.
+    asyncio.run(executor.tick(PONTA_AT))
+    assert driver.calls[-2:] == [
+        ("set_state", ("discharge", None, None)),
         ("set_discharge_limit", 2500.0),
     ]
 
