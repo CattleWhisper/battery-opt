@@ -39,6 +39,7 @@ the coordinator).
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -55,6 +56,8 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
     from .prices_source import DaySeries
+
+_LOGGER = logging.getLogger(__name__)
 
 ARCHIVE_SUBDIR = "battery_opt/prices"
 LOAD_ARCHIVE_SUBDIR = "battery_opt/load"
@@ -86,6 +89,15 @@ def _write_file(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+async def _async_write(hass: HomeAssistant, path: Path, payload: dict) -> None:
+    """Write an archive file; a failure is logged, never raised."""
+    try:
+        await hass.async_add_executor_job(_write_file, path, payload)
+    except OSError as err:
+        # The archive is a by-product: the plan must not depend on it.
+        _LOGGER.warning("Could not write the archive file %s: %s", path, err)
+
+
 async def async_archive_day(
     hass: HomeAssistant,
     day: date,
@@ -95,7 +107,7 @@ async def async_archive_day(
     """Write today's price series to the archive, overwriting in place."""
     path = _archive_path(hass, day)
     payload = _build_payload(day, series, tariff_key)
-    await hass.async_add_executor_job(_write_file, path, payload)
+    await _async_write(hass, path, payload)
 
 
 def _read_payload(path: Path) -> dict[str, Any]:
@@ -207,7 +219,7 @@ async def async_archive_load_day(
     """Write yesterday's observed load curve to the archive (decision 5)."""
     path = _load_archive_path(hass, day)
     payload = _build_load_payload(day, sample)
-    await hass.async_add_executor_job(_write_file, path, payload)
+    await _async_write(hass, path, payload)
 
 
 def _read_load_sample(path: Path, day: date) -> DaySample | None:

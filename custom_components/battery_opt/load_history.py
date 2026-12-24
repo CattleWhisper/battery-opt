@@ -134,18 +134,32 @@ def _hourly_watts_energy(
 def _group_into_day_samples(
     hourly: list[tuple[datetime, float | None]],
 ) -> list[DaySample]:
-    """Bucket UTC hourly points into local days, expanding each hour x4."""
+    """
+    Bucket UTC hourly points into local days, expanding each hour x4.
+
+    Hours are counted from local midnight, like every day vector: a DST
+    day has 23 or 25 of them, and the clock hour would merge or skip one.
+    """
     by_day: dict[date, dict[int, float | None]] = defaultdict(dict)
     for start_utc, watts in hourly:
-        local = dt_util.as_local(start_utc)
-        by_day[local.date()][local.hour] = watts
+        day = dt_util.as_local(start_utc).date()
+        by_day[day][_hours_between(_local_midnight(day), start_utc)] = watts
     samples = []
     for day, hours in sorted(by_day.items()):
+        following = _local_midnight(day + timedelta(days=1))
         slots: list[float | None] = []
-        for hour in range(24):
+        for hour in range(_hours_between(_local_midnight(day), following)):
             slots.extend([hours.get(hour)] * 4)
         samples.append(DaySample(day=day, load_w=tuple(slots)))
     return samples
+
+
+def _local_midnight(day: date) -> datetime:
+    return dt_util.as_utc(dt_util.start_of_local_day(day))
+
+
+def _hours_between(start: datetime, end: datetime) -> int:
+    return round((end - start).total_seconds() / 3600)
 
 
 async def async_load_samples(

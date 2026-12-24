@@ -12,12 +12,11 @@ OMIE service stub pattern from test_config_flow.py.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
-from zoneinfo import ZoneInfo
 
+import pytest
 import voluptuous as vol
 from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.helpers import config_validation as cv
@@ -30,11 +29,13 @@ from pytest_homeassistant_custom_component.common import (
 from custom_components.battery_opt.archive import ARCHIVE_SUBDIR
 from custom_components.battery_opt.const import (
     CONF_CAPACITY_KWH,
+    CONF_DRY_RUN,
     CONF_PLAN_WEAR,
     CONF_RESERVE_FLOOR_PCT,
     CONF_WEAR_COST,
     DOMAIN,
 )
+from tests.omie_stub import market_day_rows
 
 if TYPE_CHECKING:
     from freezegun.api import FrozenDateTimeFactory
@@ -63,23 +64,10 @@ _OMIE_SERVICE_SCHEMA = vol.Schema(
 
 def _register_core_omie_service(hass: HomeAssistant) -> None:
     """Stub HA core's omie.get_prices_for_date service (always succeeds)."""
-    cet = ZoneInfo("Europe/Madrid")
 
     async def handler(call: ServiceCall) -> dict:
         market_date = call.data["date"]
-        midnight = datetime(
-            market_date.year, market_date.month, market_date.day, tzinfo=cet
-        )
-        return {
-            "pt": [
-                {
-                    "start": (midnight + timedelta(minutes=15 * i)).isoformat(),
-                    "end": (midnight + timedelta(minutes=15 * (i + 1))).isoformat(),
-                    "price": 0.06,
-                }
-                for i in range(96)
-            ]
-        }
+        return {"pt": market_day_rows(market_date)}
 
     hass.services.async_register(
         "omie",
@@ -210,3 +198,40 @@ async def test_healthy_plan_has_no_fallback_marker(hass: HomeAssistant) -> None:
     assert entry.runtime_data.coordinator.data["fallback"] is None
     plan_state = hass.states.get("sensor.battery_opt_plan")
     assert plan_state.attributes["fallback"] is None
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_the_saving_to_reconcile_is_that_of_the_plan_in_use(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, *, dry_run: bool
+) -> None:
+    """In dry-run the static plan runs, so its forecast is the one owed."""
+    freezer.move_to("2026-01-14T12:00:00+00:00")  # a weekday: both plans cycle
+    _register_core_omie_service(hass)
+    entry = MockConfigEntry(domain=DOMAIN, data={**PARAMETERS, CONF_DRY_RUN: dry_run})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    data = entry.runtime_data.coordinator.data
+    greedy = data["forecast_saving_eur"]
+    static = greedy - data["vs_static_eur"]
+    assert static != pytest.approx(greedy, abs=1e-3)
+    expected = static if dry_run else greedy
+    assert data["actuated_saving_eur"] == pytest.approx(expected, abs=1e-3)
+
+
+async def test_an_archive_that_cannot_be_written_does_not_stop_the_plan(
+    hass: HomeAssistant,
+) -> None:
+    """The archive is a by-product: a full disk must not cost the plan."""
+    _register_core_omie_service(hass)
+    entry = MockConfigEntry(domain=DOMAIN, data=dict(PARAMETERS))
+    entry.add_to_hass(hass)
+    with patch(
+        "custom_components.battery_opt.archive._write_file",
+        side_effect=OSError("disk full"),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.runtime_data.coordinator.data["prices_ok"] is True

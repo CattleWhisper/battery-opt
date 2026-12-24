@@ -37,6 +37,8 @@ from dataclasses import dataclass
 from math import fsum
 from typing import TYPE_CHECKING
 
+from .calendar import interval_time, quarters_in_day
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import date
@@ -113,23 +115,51 @@ def forecast_load(  # noqa: PLR0913
     if len(history) < occurrences:
         raw = [base_load_w] * n_intervals
     else:
+        aligned = [_on_the_clock_of(day, sample, n_intervals) for sample in history]
         raw = [
-            _slot_forecast(history, slot, min_slot_samples, base_load_w)
+            _slot_forecast(aligned, slot, min_slot_samples, base_load_w)
             for slot in range(n_intervals)
         ]
     return [max(0.0, load - solar) for load, solar in zip(raw, solar_w, strict=True)]
 
 
+def _on_the_clock_of(
+    day: date, sample: DaySample, n_intervals: int
+) -> Sequence[float | None]:
+    """
+    Return `sample`'s values at the clock times of `day`'s quarters.
+
+    Day vectors count ELAPSED quarters, so the same index is the same
+    clock time only between days of the same length. A DST day, as the
+    target or in the history, is matched by clock time instead: habits
+    follow the clock. The hour that repeats reads its first pass; the
+    hour that does not exist has no value.
+    """
+    if quarters_in_day(sample.day) == quarters_in_day(day):
+        return sample.load_w
+    by_clock: dict[tuple[int, int], float | None] = {}
+    # A vector of another length predates this and was built by the clock.
+    elapsed = len(sample.load_w) == quarters_in_day(sample.day)
+    for index, value in enumerate(sample.load_w):
+        if elapsed:
+            start = interval_time(sample.day, index)
+            by_clock.setdefault((start.hour, start.minute), value)
+        else:
+            by_clock[divmod(index, 4)[0], index % 4 * 15] = value
+    starts = (interval_time(day, index) for index in range(n_intervals))
+    return [by_clock.get((start.hour, start.minute)) for start in starts]
+
+
 def _slot_forecast(
-    history: list[DaySample],
+    history: Sequence[Sequence[float | None]],
     slot: int,
     min_slot_samples: int,
     base_load_w: float,
 ) -> float:
     values = [
-        sample.load_w[slot]
-        for sample in history
-        if slot < len(sample.load_w) and sample.load_w[slot] is not None
+        load_w[slot]
+        for load_w in history
+        if slot < len(load_w) and load_w[slot] is not None
     ]
     if len(values) < min_slot_samples:
         return base_load_w

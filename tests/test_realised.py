@@ -12,9 +12,11 @@ persistence via the Store.
 from __future__ import annotations
 
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 
 import pytest
+from homeassistant.helpers.storage import Store
 from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
     async_mock_service,
@@ -141,7 +143,7 @@ async def test_day_folds_and_month_report_fires_with_deviation_flag(
     await tracker.async_start()
 
     # The coordinator records a small forecast for the day.
-    stub.data = {"plan_date": "2026-08-31", "forecast_saving_eur": 0.05}
+    stub.data = {"plan_date": "2026-08-31", "actuated_saving_eur": 0.05}
     stub.listeners[0]()
 
     freezer.tick(timedelta(minutes=15))
@@ -301,4 +303,78 @@ async def test_a_partial_fleet_books_nothing(
     _set_power(hass, 0.0)
     await hass.async_block_till_done()
     assert tracker.state.discharged_kwh == pytest.approx(0.2)
+    tracker.async_stop()
+
+
+async def test_the_ledger_records_the_saving_of_the_plan_in_use(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The optimiser's forecast is not owed while another plan runs."""
+    freezer.move_to("2026-08-08T10:00:00+00:00")
+    stub = _StubCoordinator(hass)
+    tracker = RealisedTracker(stub, "entry_plan", [ENTITY_ID])
+    await tracker.async_start()
+    stub.data = {
+        "plan_date": "2026-08-08",
+        "forecast_saving_eur": 0.50,
+        "actuated_saving_eur": 0.05,
+    }
+    stub.listeners[0]()
+    assert tracker.ledger.forecast_daily == {"2026-08-08": 0.05}
+    tracker.async_stop()
+
+
+async def test_a_chatty_sensor_does_not_write_the_disk_every_second(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A power sensor reports every second; the flash card should not."""
+    freezer.move_to("2026-08-08T10:00:01+00:00")
+    _set_power(hass, 100.0)
+    tracker = RealisedTracker(_StubCoordinator(hass), "entry_chatty", [ENTITY_ID])
+    await tracker.async_start()
+    writes = 0
+    real_save = Store.async_save
+
+    async def counting(store: Store, data: Any) -> None:
+        nonlocal writes
+        writes += 1
+        await real_save(store, data)
+
+    with patch.object(Store, "async_save", counting):
+        for second in range(50):
+            freezer.tick(1)
+            _set_power(hass, 101.0 + second)
+            await hass.async_block_till_done()
+        assert writes == 0
+        tracker.async_stop()  # nothing booked is lost on the way out
+        await hass.async_block_till_done()
+        assert writes == 1
+
+    again = RealisedTracker(_StubCoordinator(hass), "entry_chatty", [ENTITY_ID])
+    await again.async_start()
+    assert again.state.discharged_kwh == pytest.approx(tracker.state.discharged_kwh)
+    assert again.state.discharged_kwh > 0
+    again.async_stop()
+
+
+async def test_the_last_minutes_before_midnight_belong_to_the_closing_day(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The midnight tick books what ran up to it, and only then turns the day."""
+    # The bare hass fixture runs in US/Pacific: 06:55 UTC = 23:55 local.
+    freezer.move_to("2026-08-09T06:55:00+00:00")
+    _set_power(hass, 6000.0)
+    tracker = RealisedTracker(_StubCoordinator(hass), "midnight", [ENTITY_ID])
+    await tracker.async_start()
+    await _run_to(hass, freezer, 5)
+
+    assert tracker.state.day == "2026-08-09"
+    assert tracker.state.discharged_kwh == 0.0
+    # 0.5 kWh at 0.30, less 0.020 of wear on each kWh.
+    assert tracker.ledger.realised_daily == {
+        "2026-08-08": pytest.approx(0.5 * (0.30 - 0.020))
+    }
     tracker.async_stop()

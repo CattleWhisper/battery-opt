@@ -321,3 +321,26 @@ def test_merge_fills_the_gaps_of_the_preferred_day() -> None:
     recorder = DaySample(day=day, load_w=(2000.0,) * 96)
     merged = merge_day_samples([archived], [recorder])
     assert merged == [DaySample(day=day, load_w=(2000.0,) * 4 + (900.0,) * 92)]
+
+
+def test_history_lines_up_by_the_clock_on_a_dst_day() -> None:
+    """Lunch is at 12:00 on the 25-hour day too, 52 quarters in."""
+    target = date(2026, 10, 25)  # Sunday, 100 quarters
+    lunch = (500.0,) * 48 + (3000.0,) * 48
+    samples = [DaySample(day=date(2026, 10, d), load_w=lunch) for d in (18, 11, 4)] + [
+        DaySample(day=date(2026, 9, 27), load_w=lunch)
+    ]
+    forecast = forecast_load(target, samples, [0.0] * 100, n_intervals=100)
+    assert forecast[:52] == [500.0] * 52
+    assert forecast[52:] == [3000.0] * 48
+
+
+def test_a_dst_day_in_the_history_is_read_by_the_clock() -> None:
+    """The 25-hour day's 12:00 is its quarter 52; 01:00 is the first one."""
+    dst_day = DaySample(day=date(2026, 10, 25), load_w=tuple(map(float, range(100))))
+    forecast = forecast_load(
+        date(2026, 11, 1), [dst_day], ZERO_SOLAR, occurrences=1, min_slot_samples=1
+    )
+    assert forecast[4] == 4.0  # 01:00, the first time round
+    assert forecast[8] == 12.0  # 02:00
+    assert forecast[48] == 52.0  # 12:00

@@ -12,9 +12,8 @@ published this far ahead.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import TYPE_CHECKING
-from zoneinfo import ZoneInfo
 
 import voluptuous as vol
 from homeassistant.core import ServiceCall, SupportsResponse
@@ -29,6 +28,8 @@ from custom_components.battery_opt.const import (
     CONF_WEAR_COST,
     DOMAIN,
 )
+from custom_components.battery_opt.core.calendar import quarters_in_day
+from tests.omie_stub import market_day_rows
 
 if TYPE_CHECKING:
     from freezegun.api import FrozenDateTimeFactory
@@ -59,7 +60,6 @@ def _register_core_omie_service(hass: HomeAssistant, days_available: int) -> Non
     beyond that raises, exactly like the real integration before a
     date is published — used here to control whether D+2 "exists".
     """
-    cet = ZoneInfo("Europe/Madrid")
     first_served = dt_util.now().date()
 
     async def handler(call: ServiceCall) -> dict:
@@ -69,19 +69,7 @@ def _register_core_omie_service(hass: HomeAssistant, days_available: int) -> Non
 
             msg = "data_not_available"
             raise ServiceValidationError(msg)
-        midnight = datetime(
-            market_date.year, market_date.month, market_date.day, tzinfo=cet
-        )
-        return {
-            "pt": [
-                {
-                    "start": (midnight + timedelta(minutes=15 * i)).isoformat(),
-                    "end": (midnight + timedelta(minutes=15 * (i + 1))).isoformat(),
-                    "price": 0.06,
-                }
-                for i in range(96)
-            ]
-        }
+        return {"pt": market_day_rows(market_date)}
 
     hass.services.async_register(
         "omie",
@@ -177,8 +165,9 @@ async def test_tomorrow_preview_absent_when_d_plus_1_not_yet_published(
     assert price_state.attributes["tomorrow_prices_padded"] is None
     # Without the preview the SoC trajectories stay today-only.
     soc_state = hass.states.get("sensor.battery_opt_soc_forecast")
-    assert len(soc_state.attributes["greedy_trajectory_pct"]) == 97
-    assert len(soc_state.attributes["static_trajectory_pct"]) == 97
+    boundaries = quarters_in_day(dt_util.now().date()) + 1  # 97 but on DST days
+    assert len(soc_state.attributes["greedy_trajectory_pct"]) == boundaries
+    assert len(soc_state.attributes["static_trajectory_pct"]) == boundaries
 
 
 async def test_tomorrow_preview_absent_without_omie(hass: HomeAssistant) -> None:
@@ -191,3 +180,26 @@ async def test_tomorrow_preview_absent_without_omie(hass: HomeAssistant) -> None
     coordinator = entry.runtime_data.coordinator
     assert coordinator.data["tomorrow_prices_eur_kwh"] is None
     assert coordinator.data["tomorrow_charge_w"] is None
+
+
+async def test_tomorrow_preview_survives_a_floor_with_more_decimals(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """
+    Today's planned end is published rounded; the seed must not be.
+
+    27% of 5.12 kWh is 1.3824: rounded to 1.382 it sits under the
+    floor, and a plan seeded there fails validation.
+    """
+    freezer.move_to("2026-01-14T12:00:00+00:00")
+    _register_core_omie_service(hass, days_available=2)
+    entry = MockConfigEntry(domain=DOMAIN, data={**PARAMETERS, CONF_CAPACITY_KWH: 5.12})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    data = entry.runtime_data.coordinator.data
+    assert data["fallback"] is None
+    assert data["tomorrow_charge_w"] is not None
+    assert data["tomorrow_plan_soc_kwh"] is not None

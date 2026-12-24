@@ -69,6 +69,7 @@ from .const import (
     CONF_GRID_ENERGY_SENSOR,
 )
 from .core.appliance import cheap_periods, expensive_periods, price_cutoff
+from .core.calendar import quarter_index
 from .core.plan import price_segments, schedule_segments
 from .cost import CostTracker
 from .entity import device_info_for
@@ -669,8 +670,8 @@ class SocForecastSensor(QuarterHourMixin, CoordinatorEntity["BatteryOptCoordinat
         """Planned SoC (%) at the end of the current quarter-hour."""
         trajectory = self._executor_trajectory()
         if trajectory is not None:
-            now = dt_util.now()
-            index = min((now.hour * 60 + now.minute) // 15 + 1, len(trajectory) - 1)
+            # Elapsed quarters, not the wall clock: a DST day has 92 or 100.
+            index = min(quarter_index(dt_util.now()) + 1, len(trajectory) - 1)
             return self._to_pct(trajectory[index])
         kwh = self.coordinator.forecast_soc_kwh()
         return None if kwh is None else self._to_pct(kwh)

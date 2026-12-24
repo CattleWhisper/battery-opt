@@ -16,7 +16,9 @@ the month changes (or a restart lands in a new month), the monthly
 reconciliation report goes out as a persistent notification —
 deviation beyond ±10% is flagged in the body (spec Task 13). The
 coordinator listener keeps each day's forecast saving recorded in the
-ledger, so the comparison needs no end-of-day capture race.
+ledger, so the comparison needs no end-of-day capture race. The
+forecast recorded is that of the plan the executor runs: the static
+schedule in dry-run, the optimiser's plan otherwise.
 
 A sensor may report only when its value changes, so silence is not an
 outage: a timer books the held power every five minutes, for as long as
@@ -54,6 +56,9 @@ _STORE_VERSION = 1
 
 # Longer gaps integrate as zero: the timer below was not running.
 MAX_SAMPLE_GAP_S = 900.0
+# A power sensor may report every second: writes wait and are merged.
+# Home Assistant flushes a waiting write when it stops.
+SAVE_DELAY_S = 60.0
 
 
 class RealisedTracker:
@@ -125,17 +130,19 @@ class RealisedTracker:
         ]
 
     def async_stop(self) -> None:
-        """Unsubscribe every listener."""
+        """Unsubscribe every listener and write what is waiting."""
+        if not self._unsubs:
+            return
         for unsub in self._unsubs:
             unsub()
         self._unsubs = []
+        self.hass.async_create_task(self._store.async_save(self._stored()))
+
+    def _stored(self) -> dict[str, Any]:
+        return {"day": self.state.as_dict(), "ledger": self.ledger.as_dict()}
 
     def _save(self) -> None:
-        self.hass.async_create_task(
-            self._store.async_save(
-                {"day": self.state.as_dict(), "ledger": self.ledger.as_dict()}
-            )
-        )
+        self._store.async_delay_save(self._stored, SAVE_DELAY_S)
 
     def _maybe_roll_month(self) -> None:
         month = dt_util.now().date().isoformat()[:7]
@@ -179,7 +186,8 @@ class RealisedTracker:
     def _handle_coordinator_update(self) -> None:
         data = self._coordinator.data or {}
         plan_date = data.get("plan_date")
-        forecast = data.get("forecast_saving_eur")
+        # The plan in use, which in dry-run is not the optimiser's.
+        forecast = data.get("actuated_saving_eur")
         if plan_date is None or forecast is None:
             return
         self.ledger.record_forecast(str(plan_date), forecast)

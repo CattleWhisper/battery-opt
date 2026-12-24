@@ -19,7 +19,7 @@ MIDNIGHT = datetime(2026, 1, 15, tzinfo=UTC)  # Lisbon == UTC in January
 
 
 async def _load(
-    hass: HomeAssistant, unit: str, rows: list[dict[str, Any]]
+    hass: HomeAssistant, unit: str, rows: list[dict[str, Any]], day: date = DAY
 ) -> tuple[list, datetime]:
     """Run the adapter over `rows`, honouring the window it asks for."""
     await hass.config.async_set_time_zone("Europe/Lisbon")
@@ -39,7 +39,7 @@ async def _load(
     ) as get_instance:
         get_instance.return_value.async_add_executor_job = AsyncMock(side_effect=job)
         samples = await async_load_samples(
-            hass, METER, DAY + timedelta(days=1), lookback_days=1
+            hass, METER, day + timedelta(days=1), lookback_days=1
         )
     return samples, asked[0]
 
@@ -95,3 +95,22 @@ async def test_an_unknown_unit_yields_no_history(hass: HomeAssistant) -> None:
     """A temperature sensor is not a load."""
     hass.states.async_set(METER, "21", {"unit_of_measurement": "C"})
     assert await async_load_samples(hass, METER, DAY) == []
+
+
+@pytest.mark.parametrize(
+    ("day", "hours"), [(date(2026, 10, 25), 25), (date(2026, 3, 29), 23)]
+)
+async def test_a_dst_day_keeps_every_real_hour(
+    hass: HomeAssistant, day: date, hours: int
+) -> None:
+    """Hours are counted from midnight: none is merged, none is invented."""
+    midnight = datetime(day.year, day.month, day.day, tzinfo=UTC)
+    if day.month == 10:  # still summer time at this midnight
+        midnight -= timedelta(hours=1)
+    rows = [
+        {"start": (midnight + timedelta(hours=h)).timestamp(), "mean": 100.0 + h}
+        for h in range(hours)
+    ]
+    samples, _ = await _load(hass, "W", rows, day)
+    assert [s.day for s in samples] == [day]
+    assert list(samples[0].load_w) == [100.0 + h for h in range(hours) for _ in "1234"]

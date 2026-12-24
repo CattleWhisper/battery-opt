@@ -9,8 +9,10 @@ home-assistant/core sources.
 """
 
 import itertools
+import json
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -27,6 +29,8 @@ from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_mock_service,
 )
+
+from tests.omie_stub import market_day_rows
 
 if TYPE_CHECKING:
     from freezegun.api import FrozenDateTimeFactory
@@ -92,7 +96,6 @@ def _register_core_omie_service(
     calls: list | None = None,
 ) -> None:
     """Stub HA core's omie.get_prices_for_date service."""
-    cet = ZoneInfo("Europe/Madrid")
     first_served = dt_util.now().date()
 
     async def handler(call: ServiceCall) -> dict:
@@ -102,18 +105,8 @@ def _register_core_omie_service(
         if (market_date - first_served).days >= days_available:
             msg = "data_not_available"
             raise ServiceValidationError(msg)
-        midnight = datetime(
-            market_date.year, market_date.month, market_date.day, tzinfo=cet
-        )
         return {
-            country: [
-                {
-                    "start": (midnight + timedelta(minutes=15 * i)).isoformat(),
-                    "end": (midnight + timedelta(minutes=15 * (i + 1))).isoformat(),
-                    "price": 0.06,
-                }
-                for i in range(96)
-            ]
+            country: market_day_rows(market_date)
             for country in call.data["countries"]
             if country == "pt"
         }
@@ -493,6 +486,8 @@ async def test_a_floor_with_many_decimals_keeps_the_dynamic_plan(
         for _ in range(2):
             await coordinator.async_refresh()
             assert coordinator.data["fallback"] is None
+            # Tomorrow's plan starts from today's end, at the floor too.
+            assert coordinator.data["tomorrow_charge_w"] is not None
 
 
 async def test_planning_only_computes_plan_from_core_omie(
@@ -1176,3 +1171,15 @@ async def test_entities_exist_and_health_follows_the_executor(
     assert soc_forecast.attributes["source"] == "executor"
     assert len(soc_forecast.attributes["trajectory_kwh"]) == 97
     assert 27.0 <= float(soc_forecast.state) <= 100.0
+
+
+@pytest.mark.parametrize("step", ["user", "reconfigure"])
+@pytest.mark.parametrize("file", ["strings.json", "translations/en.json"])
+def test_every_battery_field_has_a_label(step: str, file: str) -> None:
+    """A field with no label shows its raw key in the form."""
+    from custom_components.battery_opt import config_flow  # noqa: PLC0415
+
+    text = (Path(config_flow.__file__).parent / file).read_text(encoding="utf-8")
+    labels = json.loads(text)["config_subentries"]["battery"]["step"][step]["data"]
+    fields = {str(key) for key in config_flow._battery_schema({}).schema}  # noqa: SLF001
+    assert fields - set(labels) == set()

@@ -155,6 +155,7 @@
             "discharge_cutoff_number": "Discharge floor cutoff entity (discharging_cutoff_capacity, optional)",
             "max_discharge_power_number": "Anti-feed cap entity (max_discharge_power, optional - required by the power limit mode, which then manages it)",
             "battery_power_sensor": "This battery's power sensor (W, HA convention: positive = discharging)",
+            "soc_sensor": "This battery's state of charge sensor (%, optional - read once just after midnight to start the day's plan from the real charge)",
             "capacity_kwh": "Usable capacity of this battery (kWh)",
             "self_discharge_w": "Standby self-discharge of this battery (W)"
           }
@@ -172,6 +173,7 @@
             "discharge_cutoff_number": "Discharge floor cutoff entity (discharging_cutoff_capacity, optional)",
             "max_discharge_power_number": "Anti-feed cap entity (max_discharge_power, optional - required by the power limit mode, which then manages it)",
             "battery_power_sensor": "This battery's power sensor (W, HA convention: positive = discharging)",
+            "soc_sensor": "This battery's state of charge sensor (%, optional - read once just after midnight to start the day's plan from the real charge)",
             "capacity_kwh": "Usable capacity of this battery (kWh)",
             "self_discharge_w": "Standby self-discharge of this battery (W)"
           }

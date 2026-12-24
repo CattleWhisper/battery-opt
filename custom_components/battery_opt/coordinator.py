@@ -410,6 +410,7 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         n = len(prices) if prices is not None else quarters_in_day(today)
         load = await self._forecast_load_vector(today, n)
         data.update(self._advisory_plan(params, prices, load))
+        data["actuated_saving_eur"] = self._actuated_saving_eur(data)
         data["prices_eur_kwh"] = prices if data["prices_ok"] else None
         data["prices_padded"] = series.padded if series is not None else False
         data["prices_estimated"] = series.estimated if series is not None else False
@@ -438,9 +439,31 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             BEST_PERIODS_LOOKBACK_DAYS,
             tariff_key=self.tariff.key,
         )
-        greedy_end = data["plan_soc_kwh"][-1] if data["fallback"] is None else None
+        # The published end is rounded, and a floor with more decimals
+        # (27% of 5.12 kWh) rounds to just under itself.
+        greedy_end = (
+            self._inside_envelope(data["plan_soc_kwh"][-1])
+            if data["fallback"] is None
+            else None
+        )
         data.update(await self._tomorrow_preview(today, params, greedy_end))
         return data
+
+    def _actuated_saving_eur(self, data: dict[str, Any]) -> float | None:
+        """
+        Forecast saving of the plan the executor runs today.
+
+        In dry-run that is the static schedule, not the optimiser's
+        plan: the month report compares what was realised with this.
+        UPS mode runs its own plan whatever the dry-run setting.
+        """
+        forecast = data["forecast_saving_eur"]
+        vs_static = data["vs_static_eur"]
+        if forecast is None or vs_static is None:
+            return forecast
+        if self.dry_run and not data.get("ups_mode"):
+            return round(forecast - vs_static, 4)
+        return forecast
 
     async def _tomorrow_preview(
         self,
@@ -658,10 +681,9 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         exactly `apply_intraday_correction`'s "not yet observed"
         convention, with no extra bookkeeping needed for "now".
 
-        A length mismatch (a DST-shifted 92/100-interval day the
-        hour-expanded adapter can't align to `forecast`'s own vector —
-        not material, CONTEXT.md) skips correction rather than
-        misaligning quarters.
+        Both vectors count elapsed quarters, DST days included; a
+        length mismatch (a meter in another time zone than Lisbon's)
+        skips correction rather than misaligning quarters.
         """
         tomorrow = today + timedelta(days=1)
         todays_samples = await async_load_samples(
@@ -987,9 +1009,8 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.hass, entity_id, yesterday, lookback_days=LOOKBACK_DAYS
         )
         forecast_samples = merge_day_samples(archived, adapter)
-        forecast = forecast_load(
-            yesterday, forecast_samples, [0.0] * len(observed.load_w)
-        )
+        n = len(observed.load_w)  # 92 or 100 on a DST day
+        forecast = forecast_load(yesterday, forecast_samples, [0.0] * n, n_intervals=n)
         errors = [
             abs(forecast_value - observed_value)
             for forecast_value, observed_value in zip(

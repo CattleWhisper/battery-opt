@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from homeassistant.config_entries import ConfigSubentryData
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.core import CoreState
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -427,3 +429,54 @@ async def test_a_charge_that_cannot_be_stopped_is_reported(
     assert services.calls == [(f"select.m{other}_mode", "standby")]
     assert len(notes) == 1
     assert "still be charging" in notes[0].data["message"]
+
+
+async def test_a_restart_takes_the_charge_back_at_once(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """No watchdog: a charge left running must not wait for the quarter."""
+    hass.set_state(CoreState.starting)
+    _entry, services = await _setup(hass, freezer, "00:05")
+    assert services.calls == []  # the battery's entities may still be loading
+    hass.states.async_set("sensor.grid_power", "4600")  # 2 kW house + 2.6 kW
+    hass.states.async_set("sensor.m1_power", "-2500")
+    hass.set_state(CoreState.running)
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert services.values("select.m1_mode") == ["charge"]
+    assert services.values("number.m1_charge_power") == [2300.0]
+
+
+async def test_a_meter_that_stops_reporting_ends_the_full_power_charge(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A frozen meter sends no events: a timer has to notice it."""
+    entry, services = await _charging(hass, freezer)
+    assert entry.runtime_data.charge_loop.last_setpoint_w == 2500.0
+    for _ in range(13):  # over two minutes of silence
+        freezer.tick(10)
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert services.values("number.m1_charge_power") == [2000.0]
+    assert entry.runtime_data.charge_loop.fallback
+
+
+async def test_the_soc_forecast_follows_the_real_hours_on_a_dst_day(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The hour that repeats in October moves the clock, not the plan."""
+    monkeypatch.setattr("tests.test_wiring.DAY", "2026-10-25")
+    entry, _ = await _setup(hass, freezer, "00:50")
+    await _at(hass, freezer, "01:00")  # the second 01:00: two hours in
+    trajectory = entry.runtime_data.executor.planned_soc_trajectory()
+    assert len(trajectory) == 101
+    # A Sunday only loses standby drain, 0.1% of charge a quarter: enough
+    # to tell quarter 9 (right) from quarter 5 (the wall clock's).
+    capacity = entry.runtime_data.coordinator.battery_params.cap_usable_kwh
+    right, wrong = (round(trajectory[i] / capacity * 100, 1) for i in (9, 5))
+    assert right < wrong
+    state = hass.states.get("sensor.battery_opt_soc_forecast")
+    assert state.attributes["source"] == "executor"
+    assert float(state.state) == right
