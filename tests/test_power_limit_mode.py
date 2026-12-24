@@ -120,6 +120,24 @@ async def test_the_meter_drives_support_and_charging(
     assert entry.runtime_data.executor.last_action == "discharge"
 
 
+async def test_a_battery_sensor_silent_at_zero_keeps_the_mode_working(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Template sensors do not report an unchanged 0 W (2026-12-24)."""
+    freezer.move_to(WINTER_THURSDAY)
+    entry = await _setup(hass)
+    freezer.tick(600)
+    _enabled_at_3_kw(entry)
+    numbers = async_mock_service(hass, "number", "set_value")
+    async_mock_service(hass, "select", "select_option")
+    async_mock_service(hass, "switch", "turn_on")
+    async_mock_service(hass, "switch", "turn_off")
+    hass.states.async_set("sensor.grid_power", "4300")
+    await hass.async_block_till_done()
+    assert _values(numbers, CAP) == [1300.0]
+    assert entry.runtime_data.power_limiter.fallback is False
+
+
 async def test_the_entities_control_the_limiter(
     hass: HomeAssistant, freezer: FrozenDateTimeFactory
 ) -> None:

@@ -483,7 +483,8 @@ planned CHARGE and HOLD quarters:
   to 50 W; HOLD when that is under 100 W.
 
 Planned DISCHARGE quarters run uncapped. The house load is the highest
-of the last 60 s. Missing or silent (120 s) sensors suspend the mode,
+of the last 60 s. A missing sensor, a meter silent for 120 s or a battery
+reading that contradicts its last command for 120 s suspends the mode,
 notify once and run the plan. The actuation override, plan validation
 and three-strike health policy all still apply.
 

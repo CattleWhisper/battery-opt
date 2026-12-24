@@ -36,6 +36,12 @@ RELEASE_S = 60.0
 # its power can be trusted to include it.
 RAMP_S = 5.0
 SENSOR_TIMEOUT_S = 120.0
+# A battery sensor may report only when its value changes (template
+# sensors do), so silence is not a fault. This long after a command, an
+# unchanged reading is taken as the battery's real response.
+SETTLE_S = 30.0
+# How far a silent reading may sit outside what was commanded.
+_COMMAND_TOLERANCE_W = 100.0
 MIN_CHARGE_W = 100.0
 _POWER_STEP_W = 50.0  # marstek_modbus number entities step in 50 W
 
@@ -79,6 +85,7 @@ class PowerLimiter:
         self.shortfall_w = 0.0
         self._loads: deque[tuple[float, float]] = deque()
         self._commands: deque[tuple[float, float]] = deque()
+        self._last_command: tuple[float, float] | None = None
 
     @property
     def p_max_w(self) -> float:
@@ -92,20 +99,22 @@ class PowerLimiter:
 
     def mark_command(self, net_charge_w: float) -> None:
         """Record what the battery was just told (charge-positive)."""
-        self._commands.append((self._clock(), net_charge_w))
+        self._last_command = (self._clock(), net_charge_w)
+        self._commands.append(self._last_command)
 
     def observe(self, sample: PowerSample) -> None:
-        """Take in a reading; missing or frozen sensors step aside."""
+        """Take in a reading; missing or implausible sensors step aside."""
         now = self._clock()
         if (
             sample.grid_import_w is None
             or sample.battery_charge_w is None
-            or now - min(sample.grid_read_at, sample.battery_read_at) > SENSOR_TIMEOUT_S
+            or now - sample.grid_read_at > SENSOR_TIMEOUT_S
+            or self._battery_ignores_command(sample, now)
         ):
             self._lose_sensors()
             return
         self.fallback = False
-        settled_at = sample.battery_read_at - RAMP_S
+        settled_at = max(sample.battery_read_at, now - SETTLE_S) - RAMP_S
         while self._commands and self._commands[0][0] <= settled_at:
             self._commands.popleft()
         # Commands the battery reading cannot reflect yet: take the load
@@ -120,6 +129,25 @@ class PowerLimiter:
         self.support_w = max(0.0, -sample.battery_charge_w)
         if not self._commands:
             self.shortfall_w = max(0.0, sample.grid_import_w - self.limit_w)
+
+    def _battery_ignores_command(self, sample: PowerSample, now: float) -> bool:
+        """
+        Whether a silent battery reading contradicts the last command.
+
+        Between zero and the command is always plausible: a full or
+        empty battery refuses, and anti-feed only follows the house.
+        """
+        if self._last_command is None or sample.battery_charge_w is None:
+            return False
+        commanded_at, watts = self._last_command
+        if (
+            sample.battery_read_at >= commanded_at
+            or now - commanded_at <= SENSOR_TIMEOUT_S
+        ):
+            return False
+        low = min(0.0, watts) - _COMMAND_TOLERANCE_W
+        high = max(0.0, watts) + _COMMAND_TOLERANCE_W
+        return not low <= sample.battery_charge_w <= high
 
     def _lose_sensors(self) -> None:
         self._loads.clear()

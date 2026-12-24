@@ -152,10 +152,10 @@ def test_sensor_loss_steps_aside_notifies_once_and_recovers() -> None:
     assert rig.limiter.fallback is False
 
 
-def test_a_frozen_reading_counts_as_lost() -> None:
-    """A battery sensor silent for over two minutes is not trusted."""
+def test_a_frozen_meter_counts_as_lost() -> None:
+    """House load always moves: a meter silent for two minutes is dead."""
     rig = _Rig()
-    rig.see(4300.0, 0.0, age=121.0)
+    rig.limiter.observe(PowerSample(4300.0, 0.0, rig.now - 121.0, rig.now))
     assert rig.limiter.decide("hold") is None
     assert len(rig.notices) == 1
 
@@ -179,3 +179,57 @@ def test_shortfall_reports_what_the_battery_cannot_cover() -> None:
     assert rig.limiter.support_w == 2500.0
     rig.see(2900.0, -1300.0)
     assert rig.limiter.shortfall_w == 0.0
+
+
+def test_an_idle_battery_that_stops_reporting_is_not_a_dead_sensor() -> None:
+    """
+    The owner's install, 2026-12-24: a full battery behind a template.
+
+    A template sensor reports only when its value CHANGES, so 0 W stays
+    silent for as long as the battery rests.
+    """
+    rig = _Rig(limit_w=1500.0)
+    rig.see(3782.0, 0.0, age=600.0)
+    assert rig.limiter.decide("charge") == LimitDecision("discharge", 2300.0)
+    assert rig.limiter.fallback is False
+    assert rig.notices == []
+
+
+def test_steady_charging_that_stops_reporting_is_still_believed() -> None:
+    """Same install: 896 W of charging, unchanged for six minutes."""
+    rig = _Rig()
+    rig.limiter.mark_command(900.0)
+    rig.now += 360.0
+    rig.see(2996.0, 896.0, age=350.0)
+    assert rig.limiter.house_load_w == 2100.0
+    assert rig.limiter.fallback is False
+
+
+def test_an_unchanged_reading_settles_after_a_while() -> None:
+    """A full battery refuses the charge: its 0 W must count in the end."""
+    rig = _Rig(limit_w=1500.0)
+    rig.limiter.mark_command(500.0)
+    rig.now += 10.0
+    rig.see(1900.0, 0.0, age=600.0)
+    assert rig.limiter.house_load_w == 1400.0  # may still be ramping
+    rig.now += 90.0
+    rig.see(1900.0, 0.0, age=700.0)
+    assert rig.limiter.house_load_w == 1900.0
+    assert rig.limiter.decide("hold") == LimitDecision("discharge", 400.0)
+
+
+def test_a_battery_reading_that_ignores_commands_suspends_the_mode() -> None:
+    """Stuck at 2 kW of charging after an order to discharge: not credible."""
+    rig = _Rig()
+    rig.see(2000.0, 2000.0)
+    rig.limiter.mark_command(-1300.0)
+    rig.now += 60.0
+    rig.see(4300.0, 2000.0, age=60.0)
+    assert rig.limiter.fallback is False
+    rig.now += 61.0
+    rig.see(4300.0, 2000.0, age=122.0)
+    assert rig.limiter.fallback is True
+    assert rig.limiter.decide("hold") is None
+    # A new reading brings the mode back.
+    rig.see(4300.0, 0.0)
+    assert rig.limiter.fallback is False

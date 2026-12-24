@@ -44,8 +44,16 @@ W, default 4400) layer on top of whatever plan is active:
 - **It wins over UPS mode** (owner's choice): peaks may spend the
   outage reserve, and below the 27% floor, because run-time floor
   enforcement is the battery's (ADR-0008).
-- **Sensor loss** (missing, or silent for 120 s): notify once and
-  return to the normal plan until the readings come back.
+- **Sensor loss**: notify once and return to the normal plan until the
+  readings come back. Lost means a sensor is missing, the meter is
+  silent for 120 s, or the battery reading is silent for 120 s after a
+  command it contradicts.
+- **A silent battery sensor is not a fault by itself** (amended
+  2026-12-24). Template sensors report only when the value changes: a
+  full battery stays at 0 W in silence, and steady charging stayed at
+  896 W for six minutes. The first version suspended the mode in both
+  cases. An unchanged reading now counts as the battery's response 30 s
+  after a command.
 - The switch exists only when the grid meter and every battery's power
   sensor and `max_discharge_power` entity are configured. From then on
   the integration owns that entity and restores 2500 W when the mode
