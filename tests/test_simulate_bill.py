@@ -24,7 +24,9 @@ from backtest.simulate_bill import (
     TAR_ENERGIA_SIMPLES,
     load_meter,
     load_prices,
+    main,
     replay,
+    report,
 )
 from custom_components.battery_opt.core.prices import (
     K1_HORARIA,
@@ -43,9 +45,17 @@ DAY = datetime(2026, 9, 1, tzinfo=TZ)
 SIMPLES_RATE = 0.1420
 
 
-def _write_prices(directory: Path, omie_eur_mwh: float, days: int = 1) -> None:
+def _write_prices(
+    directory: Path,
+    omie_eur_mwh: float,
+    days: int = 1,
+    *,
+    first_day: int = 0,
+    tariff: str | None = None,
+) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    for offset in range(days):
+    key = {} if tariff is None else {"tariff": tariff}
+    for offset in range(first_day, first_day + days):
         day = DAY + timedelta(days=offset)
         points, delivered = [], []
         for quarter in range(96):
@@ -57,6 +67,7 @@ def _write_prices(directory: Path, omie_eur_mwh: float, days: int = 1) -> None:
                 {
                     "date": day.date().isoformat(),
                     "padded": False,
+                    **key,
                     "omie_eur_mwh": points,
                     "delivered_eur_kwh": delivered,
                 }
@@ -155,13 +166,65 @@ def test_energy_is_attributed_to_the_right_tar_period(tmp_path: Path) -> None:
     """A summer weekday's 09:15-12:15 block is ponta; the night is vazio."""
     meter = tmp_path / "meter.csv"
     _write_meter(meter, _flat_day(0.25))
-    _write_prices(tmp_path / "p", 100.0)
+    _write_prices(tmp_path / "p", 100.0, days=2)  # the last reading is day 2's
     totals = replay(load_meter(meter), load_prices(tmp_path / "p"), None, None)
 
     # 2026-09-01 is a summer Tuesday: 3 h ponta, 7 h vazio (00:00-07:00).
     assert totals.kwh_by_period["ponta"] == pytest.approx(3 * 4 * 0.25)
     assert totals.kwh_by_period["vazio"] == pytest.approx(7 * 4 * 0.25)
     assert sum(totals.kwh_by_period.values()) == pytest.approx(totals.kwh)
+
+
+def test_a_day_priced_under_another_contract_is_left_out(tmp_path: Path) -> None:
+    """
+    Its delivered prices are not Indexada Horaria's (ADR-0012).
+
+    Its energy leaves BOTH sides: one day of Indexada against two of
+    Simples would always look cheaper.
+    """
+    meter = tmp_path / "meter.csv"
+    _write_meter(
+        meter, [(DAY + timedelta(hours=h), 0.5 * h) for h in (0, 12, 23, 36, 47)]
+    )
+    prices = tmp_path / "p"
+    _write_prices(prices, 100.0, tariff="indexada_horaria/tri/semanal")
+    _write_prices(prices, 100.0, first_day=1, tariff="fixa/simples/-")
+    totals = replay(load_meter(meter), load_prices(prices), None, None)
+
+    assert totals.kwh == pytest.approx(11.5)
+    assert totals.unpriced_kwh == pytest.approx(12.0)
+    assert totals.days == {DAY.date()}
+    assert sum(totals.kwh_by_period.values()) == pytest.approx(11.5)
+    text = report(totals, SIMPLES_RATE, with_vat=True)
+    assert "1 day(s) archived under fixa/simples/-" in text
+    assert f"Simples @ 0.1420 EUR/kWh   {11.5 * SIMPLES_RATE:>10,.2f} EUR" in text
+
+
+def test_a_day_without_an_archive_is_left_out_of_both_sides(tmp_path: Path) -> None:
+    """Missing prices must not make Indexada look cheaper either."""
+    meter = tmp_path / "meter.csv"
+    _write_meter(meter, [(DAY + timedelta(hours=h), 0.5 * h) for h in (0, 23, 47)])
+    _write_prices(tmp_path / "p", 100.0)
+    totals = replay(load_meter(meter), load_prices(tmp_path / "p"), None, None)
+    assert totals.kwh == pytest.approx(11.5)
+    assert totals.unpriced_kwh == pytest.approx(12.0)
+
+
+def test_an_archive_of_another_contract_only_is_refused(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing to compare: say why instead of printing a 0 EUR Indexada."""
+    meter = tmp_path / "meter.csv"
+    _write_meter(meter, _flat_day(0.25)[:-1])
+    _write_prices(tmp_path / "p", 100.0, tariff="fixa/simples/-")
+    argv = ["simulate_bill", "--meter", str(meter), "--prices", str(tmp_path / "p")]
+    monkeypatch.setattr("sys.argv", argv)
+    assert main() == 1
+    captured = capsys.readouterr()
+    assert "fixa/simples/-" in captured.err
+    assert captured.out.count("Indexada") == 0
 
 
 def test_tri_horaria_beats_simples_on_tar_for_a_low_ponta_profile() -> None:

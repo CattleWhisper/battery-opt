@@ -449,6 +449,16 @@ def test_edp_indexada_entries_carry_the_sourced_fixed_term(path: Path) -> None:
     assert pytest.approx(K3 + TAR_POTENCIA_2026) == INDEXADA_DAILY_FIXED_EUR
 
 
+def test_the_files_agree_on_the_current_contract() -> None:
+    """The "vs" column is only right if the reference is the real offer."""
+    contracts = []
+    for path in SHIPPED_FILES:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        entry = next(t for t in data["tariff"] if t["name"] == data["reference"])
+        contracts.append((entry["fixed_eur_day"], entry["prices"]))
+    assert contracts == [(0.4347, {"simples": 0.1420})] * 2
+
+
 # --- selecting tariffs (--only) ----------------------------------------
 
 

@@ -131,10 +131,24 @@ class MonthLedger:
         return sum(self.forecast_daily.values())
 
     def deviation_pct(self) -> float | None:
-        """Realised vs forecast, %; None while the forecast sum is 0."""
-        if self.forecast_eur == 0:
+        """
+        Realised vs forecast, %, over the days that have both.
+
+        Today has a forecast before it has a closed result, and a day
+        can miss either side. None without such days, or while their
+        forecast sums to 0.
+        """
+        days = self._compared_days
+        forecast = sum(self.forecast_daily[day] for day in days)
+        if forecast == 0:
             return None
-        return (self.realised_eur - self.forecast_eur) / abs(self.forecast_eur) * 100.0
+        realised = sum(self.realised_daily[day] for day in days)
+        return (realised - forecast) / abs(forecast) * 100.0
+
+    @property
+    def _compared_days(self) -> list[str]:
+        """Days with both a closed realised saving and a forecast."""
+        return sorted(self.realised_daily.keys() & self.forecast_daily.keys())
 
     def report(self) -> str:
         """Render the monthly reconciliation notification body."""
@@ -143,17 +157,21 @@ class MonthLedger:
             f"Battery Opt report for {self.month}:",
             f"- Realised saving (measured battery flows): "
             f"€{self.realised_eur:.2f} over {len(self.realised_daily)} days",
-            f"- Forecast saving: €{self.forecast_eur:.2f}",
+            f"- Forecast saving: €{self.forecast_eur:.2f} "
+            f"over {len(self.forecast_daily)} days",
         ]
         if deviation is None:
-            lines.append("- Deviation: n/a (no forecast recorded)")
+            lines.append("- Deviation: n/a (no day with both a forecast and a result)")
         else:
             flag = (
                 " — ABOVE the 10% reconciliation threshold, investigate"
                 if abs(deviation) > DEVIATION_ALERT_PCT
                 else ""
             )
-            lines.append(f"- Deviation: {deviation:+.1f}%{flag}")
+            lines.append(
+                f"- Deviation: {deviation:+.1f}% over the "
+                f"{len(self._compared_days)} days with both{flag}"
+            )
         lines.append(
             "Reconcile the invoice against the cost sensor's monthly "
             "statistic (sensor.battery_opt_cost_today)."

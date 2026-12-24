@@ -126,6 +126,34 @@ def test_deviation_within_threshold_is_not_flagged() -> None:
     assert "+5.0%" in ledger.report()
 
 
+def test_deviation_compares_only_days_with_both_sides() -> None:
+    """
+    A perfect forecast is 0% off, whatever days are half recorded.
+
+    Today has a forecast but is not closed yet; a day without published
+    prices is measured but has no forecast.
+    """
+    ledger = MonthLedger(month="2026-08")
+    for name in ("2026-08-08", "2026-08-09"):
+        ledger.record_forecast(name, 1.00)
+    for name in ("2026-08-07", "2026-08-08"):
+        day = _day(name)
+        day.discharge_value_eur = 1.00
+        ledger.fold_day(day)
+    assert ledger.deviation_pct() == pytest.approx(0.0)
+    report = ledger.report()
+    assert "+0.0% over the 1 days with both" in report
+    assert "ABOVE" not in report
+
+
+def test_deviation_none_while_no_day_has_both_sides() -> None:
+    """Day 1 of a month: a forecast alone is not a -100% deviation."""
+    ledger = MonthLedger(month="2026-08")
+    ledger.record_forecast("2026-08-01", 1.00)
+    assert ledger.deviation_pct() is None
+    assert "n/a" in ledger.report()
+
+
 def test_ledger_store_round_trip() -> None:
     """as_dict/from_dict is lossless."""
     ledger = MonthLedger(month="2026-08")

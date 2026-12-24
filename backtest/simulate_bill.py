@@ -10,7 +10,8 @@ Deliberately reuses `core/` (ADR-0001 keeps it HA-free, which is what
 makes this possible): the TAR tables and the ponta/cheias/vazio
 calendar come from `core.prices` / `core.calendar`, never re-typed
 here. The delivered prices come from the integration's own daily
-archive, so a mismatch against `sensor.battery_opt_cost_today`'s
+archive (days archived under another contract are left out), so a
+mismatch against `sensor.battery_opt_cost_today`'s
 `variable_eur` points at the cost tracker, not at a second
 implementation of the price formula.
 
@@ -57,6 +58,7 @@ from custom_components.battery_opt.core.prices import (
     TAR_ENERGIA_2026,
     TAR_POTENCIA_2026,
 )
+from custom_components.battery_opt.core.tariff import DEFAULT_TARIFF
 
 # The invoice's own Simples TAR energia (ERSE 2026, BTN <=20.7 kVA),
 # docs/tariff-reference.md §1. Simples has no period differentiation.
@@ -82,11 +84,20 @@ class DayPrices:
     delivered_eur_kwh: list[float]
     omie_eur_mwh: list[float] = field(default_factory=list)
     padded: bool = False
+    # The contract the prices were built under (ADR-0012). Files without
+    # the key predate it: Indexada Horaria priced them.
+    tariff: str = DEFAULT_TARIFF.key
 
 
 @dataclass
 class Totals:
-    """Accumulated energy and cost across the replayed window."""
+    """
+    Accumulated energy and cost across the replayed window.
+
+    Everything but `unpriced_kwh` and `other_contract_days` covers only
+    the days with Indexada Horaria prices, so both tariffs are always
+    compared over the same energy and the same days.
+    """
 
     kwh: float = 0.0
     indexada_eur: float = 0.0
@@ -98,6 +109,9 @@ class Totals:
     omie_weighted: float = 0.0  # sum(delta_kwh * OMIE), for the break-even
     omie_kwh: float = 0.0  # kWh that had an OMIE point to weight
     days: set[date] = field(default_factory=set)
+    other_contract_days: dict[str, set[date]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
 
 
 def _parse_ts(raw: str) -> datetime | None:
@@ -189,6 +203,7 @@ def load_prices(directory: Path) -> dict[date, DayPrices]:
                 if isinstance(point, dict) and "price" in point
             ],
             padded=bool(payload.get("padded")),
+            tariff=payload.get("tariff", DEFAULT_TARIFF.key),
         )
     return archive
 
@@ -210,9 +225,9 @@ def replay(
     Mirrors `cost.py`'s CostTracker: each consecutive pair of readings
     contributes `delta` kWh priced at the quarter containing the LATER
     reading, and a negative delta (meter reset) contributes nothing.
-    Energy whose day has no archived prices is counted as energy but
-    carries no cost — reported separately so a partial archive cannot
-    quietly understate the total.
+    Energy whose day has no Indexada Horaria prices (no archive, or one
+    built under another contract) goes to `unpriced_kwh` alone, so a
+    partial archive cannot make Indexada look cheaper.
     """
     totals = Totals()
     for (_, previous), (moment, current) in pairwise(readings):
@@ -222,13 +237,15 @@ def replay(
         delta = current - previous
         if delta <= 0:  # meter reset, or no consumption
             continue
+        prices = archive.get(day)
+        if prices is None or prices.tariff != DEFAULT_TARIFF.key:
+            totals.unpriced_kwh += delta
+            if prices is not None:
+                totals.other_contract_days[prices.tariff].add(day)
+            continue
         totals.kwh += delta
         totals.days.add(day)
         totals.kwh_by_period[period(moment.replace(tzinfo=None))] += delta
-        prices = archive.get(day)
-        if prices is None:
-            totals.unpriced_kwh += delta
-            continue
         index = min(quarter_index(moment), len(prices.delivered_eur_kwh) - 1)
         cost = delta * prices.delivered_eur_kwh[index]
         totals.indexada_eur += cost
@@ -314,6 +331,21 @@ def _breakeven(totals: Totals, simples_rate: float, tar_tri: float) -> list[str]
     return lines
 
 
+def _left_out(totals: Totals) -> list[str]:
+    """Say what the comparison does not cover, and why."""
+    if not totals.unpriced_kwh:
+        return []
+    lines = [
+        f"  WARNING: {totals.unpriced_kwh:,.2f} kWh had no Indexada Horaria "
+        "prices and is EXCLUDED from both tariffs"
+    ]
+    lines.extend(
+        f"    {len(days)} day(s) archived under {key}"
+        for key, days in sorted(totals.other_contract_days.items())
+    )
+    return lines
+
+
 def report(totals: Totals, simples_rate: float, *, with_vat: bool) -> str:
     """Render the two-tariff comparison."""
     days = len(totals.days)
@@ -321,11 +353,7 @@ def report(totals: Totals, simples_rate: float, *, with_vat: bool) -> str:
     add = lines.append
 
     add(f"Window: {days} day(s) with data, {totals.kwh:,.2f} kWh imported")
-    if totals.unpriced_kwh:
-        add(
-            f"  WARNING: {totals.unpriced_kwh:,.2f} kWh had no archived prices "
-            f"and is EXCLUDED from the Indexada cost below"
-        )
+    lines.extend(_left_out(totals))
     add("")
 
     add("Consumption by TAR period")
@@ -432,7 +460,8 @@ def main() -> int:
     )
     totals = replay(readings, archive, args.start, args.end)
     if not totals.kwh:
-        print("No consumption in the selected window.", file=sys.stderr)
+        print("Nothing to compare in the selected window.", file=sys.stderr)
+        print("\n".join(_left_out(totals)), file=sys.stderr)
         return 1
     print(report(totals, args.simples_rate, with_vat=not args.no_vat))
     return 0

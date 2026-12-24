@@ -584,7 +584,7 @@ interplay against one meter, the no-watchdog check per unit/firmware.
 | 00:00:30 | Refresh so today's vector loads seconds after the date change (the 15-min poll would otherwise lag, blanking the price sensor and the cost tracker's lookup) | — |
 | Every 15 min | Apply the current interval's state (CHARGE setpoint / HOLD / DISCHARGE) | 3 Modbus failures → `healthy=off` + notification |
 | 00:05 | Close the day: load archive + MAE (the realised tracker folds its day at its own 00:00 roll) | — |
-| 00:00 on month change | Monthly reconciliation report (Task 13): persistent notification with realised vs forecast savings; deviation beyond ±10% flagged. Fired by the realised tracker's day roll; a restart landing in a new month sends it late rather than never | — |
+| 00:00 on month change | Monthly reconciliation report (Task 13): persistent notification with realised vs forecast savings; deviation, over the days that have both, beyond ±10% flagged. Fired by the realised tracker's day roll; a restart landing in a new month sends it late rather than never | — |
 | 02:00 daily | If today is the last Sunday of Mar/Oct: persistent notification prompting manual verification of the seasonal switch | — |
 
 *(A 23:55 plan-vs-real-SoC validation row was removed 2026-08-07: obsolete under ADR-0008 — no SoC is read.)*

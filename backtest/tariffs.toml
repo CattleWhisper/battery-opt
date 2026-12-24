@@ -46,11 +46,12 @@ detailed = "fixa tri-horaria semanal"
 name = "fixa simples"
 pricing = "fixa"
 option = "simples"
-# The "termo de potência" line on the invoice, 4.60 kVA, excl. VAT.
-fixed_eur_day = 0.3478
-# Invoiced rate, 15% discount (CONTEXT.md "Current tariff state";
-# confirmed against the 2 Aug - 1 Sep 2026 invoice).
-prices = { simples = 0.1337 }
+# The 15% offer discounts the energy only: the daily term, 4.60 kVA,
+# stays at the full price (tariffs-edp-2026.toml).
+fixed_eur_day = 0.4347
+# 0.1671 less 15% (CONTEXT.md "Current tariff state"). The temporary
+# 35% promotion (0.1086) is not modelled.
+prices = { simples = 0.1420 }
 
 [[tariff]]
 name = "fixa bi-horaria semanal"
