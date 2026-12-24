@@ -1,10 +1,53 @@
-# Tariff parameters for backtest/simulate_big_battery.py
+# EDP Comercial electricity tariffs, collected from edp.pt on 2026-12-24.
+# Parameters for backtest/simulate_big_battery.py (the default file).
 #
 # Every tariff below is compared in ONE run, over the same consumption,
 # the same OMIE quarters and the same battery. The ranking is by the
 # whole bill excl. VAT: energy + daily fixed term.
 #
-# All money is EUR excl. VAT.
+# ONLY 4,6 kVA (the contracted power). All money is EUR excl. VAT.
+#
+# ---------------------------------------------------------------------
+# READ BEFORE TRUSTING A RANKING
+#
+# - PRICES CHANGE ON 1 JANUARY 2027. These are the 2026 prices still on
+#   the site. The press reports EDP Comercial raising residential
+#   electricity by 4% (Lusa, 2026-11-18); no new sheet was published by
+#   2026-12-24. Collect again in January.
+# - TAR ALSO CHANGES ON 1 JANUARY 2027 (Diretiva ERSE 7/2026). The
+#   integration switches by date, but this comparison still prices the
+#   indexada entries with the 2026 TAR (backtest/tariffs.py):
+#                        2026     2027
+#     simples            0.0607   0.0457
+#     bi  fora de vazio  0.0835   0.0609
+#     bi  vazio          0.0158   0.0150
+#     tri ponta          0.2452   0.1658
+#     tri cheias         0.0412   0.0333
+#     tri vazio          0.0158   0.0150
+#     potencia 4,6 kVA   0.2291   0.2157   EUR/day
+# - "12m" offers revert to the "base" entry of the same option.
+# - "1o ano" entries spread an invoice credit over the first 12 months.
+#   Credits and pack fees include VAT, so they are divided by 1.23.
+# - Bi/tri-horaria can be contracted on either cycle at the same prices,
+#   so each appears twice; only the hours differ.
+# - Packs are listed with DD+FE only: with DD alone (or neither) the fee
+#   is the same and the discount is 2 (or 3-4) points lower.
+# - Dual offers carry these same electricity prices; gas is ignored.
+#
+# Sources (tariff list: https://www.edp.pt/particulares/energia/tarifarios/):
+#   base, -1%, -3%, packs  /media/4sndhki3/tarifarios-base.pdf
+#   pack fees              /media/w3rmurkk/fin-base-eletricidade.pdf
+#   credito 100 EUR        /media/51bpvvt0/tarifarios-100-120-ele.pdf
+#   Pingo Doce             /media/utcpkpn1/tarifarios-pingo-doce.pdf
+#   -15% energia           /media/fwvdufp2/tarifario-15-consumo.pdf
+#   -30% potencia          /media/pgbhz01o/tarifarios-30-potencia.pdf
+#   digital -20%           /media/pqjcugkq/tarifario-digital-20.pdf
+#   sempre -10% / -5%      /media/0wtd5kgl/tarifarios-descontos-para-sempre.pdf
+#   preco fixo a prazo     /media/kbon4xjt/tarifario-oferta-preco-fixo.pdf
+#   indexadas              /media/fyahebj4/fins-indexadas.pdf
+#   indexada credit T&C    /media/0imdu1yv/20260827_tccampanhaenergiaindexada.pdf
+#   mobilidade eletrica    https://helpcenter.edp.pt/media/iydd0uft/ and /viogntsy/
+#   TAR 2027               https://www.erse.pt/media/m12pdhw4/
 #
 # ---------------------------------------------------------------------
 # Per [[tariff]]:
@@ -16,7 +59,7 @@
 #                                      average OMIE (day 2 of M to day 2 of M+1)
 #   option         "simples" | "bi" | "tri"
 #   cycle          "semanal" | "diario"   (required for bi and tri)
-#   fixed_eur_day  daily fixed term, EUR/day — REQUIRED for every tariff
+#   fixed_eur_day  daily fixed term, EUR/day - REQUIRED for every tariff
 #
 # pricing = "fixa" also needs `prices`, with exactly these keys:
 #   simples:  { simples }
@@ -24,9 +67,9 @@
 #   tri:      { vazio, cheias, ponta }
 #
 # An indexada pricing takes no prices: TAR energia comes from the ERSE
-# 2026 tables (docs/tariff-reference.md §1). The offer's coefficients are
-# optional and default to the EDP offer for the pricing (§2):
-#   k1 = 1.08 (Horária) / 1.10 (Média)    k2 = 0.0185    perdas = 0.164
+# 2026 tables (docs/tariff-reference.md s1). The offer's coefficients are
+# optional and default to the EDP offer for the pricing (s2):
+#   k1 = 1.08 (Horaria) / 1.10 (Media)    k2 = 0.0185    perdas = 0.164
 #
 # A value you do not have yet: write "TODO". The script then refuses to
 # run and lists EVERY TODO at once, rather than comparing against a
@@ -34,64 +77,536 @@
 # ---------------------------------------------------------------------
 
 # The "vs" column compares every tariff against this one: your contract.
-reference = "fixa simples"
+reference = "fixa simples -15% energia (12m)"
 
 # The tariff that also gets the per-day / monthly battery report.
-detailed = "fixa tri-horaria semanal"
+detailed = "fixa tri-horaria -10% (sempre, DD+FE) semanal"
 
 
-# --- Fixed-price offers ----------------------------------------------
+# =====================================================================
+# SIMPLES - fixed price
+# =====================================================================
 
+# No discount: no direct debit/e-invoice; also what every '12m' offer
+# reverts to after 12 months, and the Pingo Doce partnership (whole
+# contract; its 10% back in store balance, max EUR 10/month, is NOT
+# modelled).
 [[tariff]]
-name = "fixa simples"
+name = "fixa simples base"
 pricing = "fixa"
 option = "simples"
-# The 15% offer discounts the energy only: the daily term, 4.60 kVA,
-# stays at the full price (tariffs-edp-2026.toml).
 fixed_eur_day = 0.4347
-# 0.1671 less 15% (CONTEXT.md "Current tariff state"). The temporary
-# 35% promotion (0.1086) is not modelled.
+prices = { simples = 0.1671 }
+
+# Oferta base with DD or FE, first 12 months.
+[[tariff]]
+name = "fixa simples -1% (DD ou FE, 12m)"
+pricing = "fixa"
+option = "simples"
+fixed_eur_day = 0.4304
+prices = { simples = 0.1654 }
+
+# Oferta base with DD+FE, first 12 months.
+[[tariff]]
+name = "fixa simples -3% (DD+FE, 12m)"
+pricing = "fixa"
+option = "simples"
+fixed_eur_day = 0.4217
+prices = { simples = 0.1621 }
+
+# Base prices + EUR 100 credit, EUR 5/month for 20 months. First-year
+# average: sheet term 0.4347 less 0.1336. Sign up by 6 Jan 2027.
+[[tariff]]
+name = "fixa simples credito 100 EUR (DD+FE, 1o ano)"
+pricing = "fixa"
+option = "simples"
+fixed_eur_day = 0.3011
+prices = { simples = 0.1671 }
+
+# Desconto para sempre with DD or FE, whole contract.
+[[tariff]]
+name = "fixa simples -5% (sempre, DD ou FE)"
+pricing = "fixa"
+option = "simples"
+fixed_eur_day = 0.4130
+prices = { simples = 0.1587 }
+
+# Desconto para sempre with DD+FE, whole contract. By 31 Dec 2026.
+[[tariff]]
+name = "fixa simples -10% (sempre, DD+FE)"
+pricing = "fixa"
+option = "simples"
+fixed_eur_day = 0.3912
+prices = { simples = 0.1504 }
+
+# 15% off the energy (DD+FE), first 12 months. By 31 Dec 2026.
+[[tariff]]
+name = "fixa simples -15% energia (12m)"
+pricing = "fixa"
+option = "simples"
+fixed_eur_day = 0.4347
 prices = { simples = 0.1420 }
 
+# Oferta digital (DD+FE), first 12 months. ONLY new customers who sign
+# up online.
 [[tariff]]
-name = "fixa bi-horaria semanal"
+name = "fixa simples -20% (digital 12m, novos clientes)"
+pricing = "fixa"
+option = "simples"
+fixed_eur_day = 0.3478
+prices = { simples = 0.1337 }
+
+# 30% off the daily term (DD+FE), first 12 months. By 31 Dec 2026.
+[[tariff]]
+name = "fixa simples -30% potencia (12m)"
+pricing = "fixa"
+option = "simples"
+fixed_eur_day = 0.3043
+prices = { simples = 0.1671 }
+
+# Pack Funciona, whole contract. Daily term = sheet 0.4173 + pack fee 0.1577
+# (EUR 5.90/month incl. VAT, 12-month lock-in).
+[[tariff]]
+name = "fixa simples -4% (Pack Funciona, DD+FE)"
+pricing = "fixa"
+option = "simples"
+fixed_eur_day = 0.5750
+prices = { simples = 0.1604 }
+
+# Pack Funciona Mais, whole contract. Daily term = sheet 0.4086 + pack fee 0.2379
+# (EUR 8.90/month incl. VAT, 12-month lock-in).
+[[tariff]]
+name = "fixa simples -6% (Pack Funciona Mais, DD+FE)"
+pricing = "fixa"
+option = "simples"
+fixed_eur_day = 0.6465
+prices = { simples = 0.1571 }
+
+# Pack Funciona Saude, whole contract. Daily term = sheet 0.3999 + pack fee 0.4250
+# (EUR 15.90/month incl. VAT, 12-month lock-in).
+[[tariff]]
+name = "fixa simples -8% (Pack Funciona Saude, DD+FE)"
+pricing = "fixa"
+option = "simples"
+fixed_eur_day = 0.8249
+prices = { simples = 0.1537 }
+
+# Price guaranteed for 12 months. By 31 Dec 2026.
+[[tariff]]
+name = "fixa simples preco fixo a prazo (12m)"
+pricing = "fixa"
+option = "simples"
+fixed_eur_day = 0.4347
+prices = { simples = 0.2391 }
+
+
+# =====================================================================
+# BI-HORARIA - fixed price
+# =====================================================================
+
+# No discount: no direct debit/e-invoice; also what every '12m' offer
+# reverts to after 12 months, and the Pingo Doce partnership (whole
+# contract; its 10% back in store balance, max EUR 10/month, is NOT
+# modelled).
+[[tariff]]
+name = "fixa bi-horaria base semanal"
 pricing = "fixa"
 option = "bi"
-cycle = "semanal"  # check the offer sheet: semanal or diario
+cycle = "semanal"
+fixed_eur_day = 0.5717
+prices = { vazio = 0.1119, fora_de_vazio = 0.1935 }
+
+[[tariff]]
+name = "fixa bi-horaria base diario"
+pricing = "fixa"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.5717
+prices = { vazio = 0.1119, fora_de_vazio = 0.1935 }
+
+# Oferta base with DD or FE, first 12 months.
+[[tariff]]
+name = "fixa bi-horaria -1% (DD ou FE, 12m) semanal"
+pricing = "fixa"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.5660
+prices = { vazio = 0.1108, fora_de_vazio = 0.1916 }
+
+[[tariff]]
+name = "fixa bi-horaria -1% (DD ou FE, 12m) diario"
+pricing = "fixa"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.5660
+prices = { vazio = 0.1108, fora_de_vazio = 0.1916 }
+
+# Oferta base with DD+FE, first 12 months.
+[[tariff]]
+name = "fixa bi-horaria -3% (DD+FE, 12m) semanal"
+pricing = "fixa"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.5545
+prices = { vazio = 0.1085, fora_de_vazio = 0.1877 }
+
+[[tariff]]
+name = "fixa bi-horaria -3% (DD+FE, 12m) diario"
+pricing = "fixa"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.5545
+prices = { vazio = 0.1085, fora_de_vazio = 0.1877 }
+
+# Base prices + EUR 100 credit, EUR 5/month for 20 months. First-year
+# average: sheet term 0.5717 less 0.1336. Sign up by 6 Jan 2027.
+[[tariff]]
+name = "fixa bi-horaria credito 100 EUR (DD+FE, 1o ano) semanal"
+pricing = "fixa"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.4381
+prices = { vazio = 0.1119, fora_de_vazio = 0.1935 }
+
+[[tariff]]
+name = "fixa bi-horaria credito 100 EUR (DD+FE, 1o ano) diario"
+pricing = "fixa"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.4381
+prices = { vazio = 0.1119, fora_de_vazio = 0.1935 }
+
+# Desconto para sempre with DD or FE, whole contract.
+[[tariff]]
+name = "fixa bi-horaria -5% (sempre, DD ou FE) semanal"
+pricing = "fixa"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.5431
+prices = { vazio = 0.1063, fora_de_vazio = 0.1838 }
+
+[[tariff]]
+name = "fixa bi-horaria -5% (sempre, DD ou FE) diario"
+pricing = "fixa"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.5431
+prices = { vazio = 0.1063, fora_de_vazio = 0.1838 }
+
+# Desconto para sempre with DD+FE, whole contract. By 31 Dec 2026.
+[[tariff]]
+name = "fixa bi-horaria -10% (sempre, DD+FE) semanal"
+pricing = "fixa"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.5145
+prices = { vazio = 0.1007, fora_de_vazio = 0.1742 }
+
+[[tariff]]
+name = "fixa bi-horaria -10% (sempre, DD+FE) diario"
+pricing = "fixa"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.5145
+prices = { vazio = 0.1007, fora_de_vazio = 0.1742 }
+
+# 15% off the energy (DD+FE), first 12 months. By 31 Dec 2026.
+[[tariff]]
+name = "fixa bi-horaria -15% energia (12m) semanal"
+pricing = "fixa"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.5717
+prices = { vazio = 0.0951, fora_de_vazio = 0.1645 }
+
+[[tariff]]
+name = "fixa bi-horaria -15% energia (12m) diario"
+pricing = "fixa"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.5717
+prices = { vazio = 0.0951, fora_de_vazio = 0.1645 }
+
+# Oferta digital (DD+FE), first 12 months. ONLY new customers who sign
+# up online.
+[[tariff]]
+name = "fixa bi-horaria -20% (digital 12m, novos clientes) semanal"
+pricing = "fixa"
+option = "bi"
+cycle = "semanal"
 fixed_eur_day = 0.4574
 prices = { vazio = 0.0895, fora_de_vazio = 0.1548 }
 
 [[tariff]]
-name = "fixa bi-horaria diario"
+name = "fixa bi-horaria -20% (digital 12m, novos clientes) diario"
 pricing = "fixa"
 option = "bi"
-cycle = "diario"  # check the offer sheet: semanal or diario
+cycle = "diario"
 fixed_eur_day = 0.4574
 prices = { vazio = 0.0895, fora_de_vazio = 0.1548 }
 
+# 30% off the daily term (DD+FE), first 12 months. By 31 Dec 2026.
 [[tariff]]
-name = "fixa tri-horaria semanal"
+name = "fixa bi-horaria -30% potencia (12m) semanal"
+pricing = "fixa"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.4002
+prices = { vazio = 0.1119, fora_de_vazio = 0.1935 }
+
+[[tariff]]
+name = "fixa bi-horaria -30% potencia (12m) diario"
+pricing = "fixa"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.4002
+prices = { vazio = 0.1119, fora_de_vazio = 0.1935 }
+
+# Pack Funciona, whole contract. Daily term = sheet 0.5488 + pack fee 0.1577
+# (EUR 5.90/month incl. VAT, 12-month lock-in).
+[[tariff]]
+name = "fixa bi-horaria -4% (Pack Funciona, DD+FE) semanal"
+pricing = "fixa"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.7065
+prices = { vazio = 0.1074, fora_de_vazio = 0.1858 }
+
+[[tariff]]
+name = "fixa bi-horaria -4% (Pack Funciona, DD+FE) diario"
+pricing = "fixa"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.7065
+prices = { vazio = 0.1074, fora_de_vazio = 0.1858 }
+
+# Pack Funciona Mais, whole contract. Daily term = sheet 0.5374 + pack fee 0.2379
+# (EUR 8.90/month incl. VAT, 12-month lock-in).
+[[tariff]]
+name = "fixa bi-horaria -6% (Pack Funciona Mais, DD+FE) semanal"
+pricing = "fixa"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.7753
+prices = { vazio = 0.1052, fora_de_vazio = 0.1819 }
+
+[[tariff]]
+name = "fixa bi-horaria -6% (Pack Funciona Mais, DD+FE) diario"
+pricing = "fixa"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.7753
+prices = { vazio = 0.1052, fora_de_vazio = 0.1819 }
+
+# Pack Funciona Saude, whole contract. Daily term = sheet 0.5260 + pack fee 0.4250
+# (EUR 15.90/month incl. VAT, 12-month lock-in).
+[[tariff]]
+name = "fixa bi-horaria -8% (Pack Funciona Saude, DD+FE) semanal"
+pricing = "fixa"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.9510
+prices = { vazio = 0.1029, fora_de_vazio = 0.1780 }
+
+[[tariff]]
+name = "fixa bi-horaria -8% (Pack Funciona Saude, DD+FE) diario"
+pricing = "fixa"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.9510
+prices = { vazio = 0.1029, fora_de_vazio = 0.1780 }
+
+# Price guaranteed for 12 months. By 31 Dec 2026.
+[[tariff]]
+name = "fixa bi-horaria preco fixo a prazo (12m) semanal"
+pricing = "fixa"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.5717
+prices = { vazio = 0.1928, fora_de_vazio = 0.2784 }
+
+[[tariff]]
+name = "fixa bi-horaria preco fixo a prazo (12m) diario"
+pricing = "fixa"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.5717
+prices = { vazio = 0.1928, fora_de_vazio = 0.2784 }
+
+
+# =====================================================================
+# TRI-HORARIA - fixed price
+# =====================================================================
+
+# No discount: no direct debit/e-invoice; also what every '12m' offer
+# reverts to after 12 months, and the Pingo Doce partnership (whole
+# contract; its 10% back in store balance, max EUR 10/month, is NOT
+# modelled).
+[[tariff]]
+name = "fixa tri-horaria base semanal"
 pricing = "fixa"
 option = "tri"
-cycle = "semanal"  # check the offer sheet: semanal or diario
+cycle = "semanal"
+fixed_eur_day = 0.5717
+prices = { vazio = 0.1119, cheias = 0.1394, ponta = 0.2856 }
+
+[[tariff]]
+name = "fixa tri-horaria base diario"
+pricing = "fixa"
+option = "tri"
+cycle = "diario"
+fixed_eur_day = 0.5717
+prices = { vazio = 0.1119, cheias = 0.1394, ponta = 0.2856 }
+
+# Oferta base with DD or FE, first 12 months.
+[[tariff]]
+name = "fixa tri-horaria -1% (DD ou FE, 12m) semanal"
+pricing = "fixa"
+option = "tri"
+cycle = "semanal"
+fixed_eur_day = 0.5660
+prices = { vazio = 0.1108, cheias = 0.1380, ponta = 0.2827 }
+
+[[tariff]]
+name = "fixa tri-horaria -1% (DD ou FE, 12m) diario"
+pricing = "fixa"
+option = "tri"
+cycle = "diario"
+fixed_eur_day = 0.5660
+prices = { vazio = 0.1108, cheias = 0.1380, ponta = 0.2827 }
+
+# Oferta base with DD+FE, first 12 months.
+[[tariff]]
+name = "fixa tri-horaria -3% (DD+FE, 12m) semanal"
+pricing = "fixa"
+option = "tri"
+cycle = "semanal"
+fixed_eur_day = 0.5545
+prices = { vazio = 0.1085, cheias = 0.1352, ponta = 0.2770 }
+
+[[tariff]]
+name = "fixa tri-horaria -3% (DD+FE, 12m) diario"
+pricing = "fixa"
+option = "tri"
+cycle = "diario"
+fixed_eur_day = 0.5545
+prices = { vazio = 0.1085, cheias = 0.1352, ponta = 0.2770 }
+
+# Base prices + EUR 100 credit, EUR 5/month for 20 months. First-year
+# average: sheet term 0.5717 less 0.1336. Sign up by 6 Jan 2027.
+[[tariff]]
+name = "fixa tri-horaria credito 100 EUR (DD+FE, 1o ano) semanal"
+pricing = "fixa"
+option = "tri"
+cycle = "semanal"
+fixed_eur_day = 0.4381
+prices = { vazio = 0.1119, cheias = 0.1394, ponta = 0.2856 }
+
+[[tariff]]
+name = "fixa tri-horaria credito 100 EUR (DD+FE, 1o ano) diario"
+pricing = "fixa"
+option = "tri"
+cycle = "diario"
+fixed_eur_day = 0.4381
+prices = { vazio = 0.1119, cheias = 0.1394, ponta = 0.2856 }
+
+# Desconto para sempre with DD or FE, whole contract.
+[[tariff]]
+name = "fixa tri-horaria -5% (sempre, DD ou FE) semanal"
+pricing = "fixa"
+option = "tri"
+cycle = "semanal"
+fixed_eur_day = 0.5431
+prices = { vazio = 0.1063, cheias = 0.1324, ponta = 0.2713 }
+
+[[tariff]]
+name = "fixa tri-horaria -5% (sempre, DD ou FE) diario"
+pricing = "fixa"
+option = "tri"
+cycle = "diario"
+fixed_eur_day = 0.5431
+prices = { vazio = 0.1063, cheias = 0.1324, ponta = 0.2713 }
+
+# Desconto para sempre with DD+FE, whole contract. By 31 Dec 2026.
+[[tariff]]
+name = "fixa tri-horaria -10% (sempre, DD+FE) semanal"
+pricing = "fixa"
+option = "tri"
+cycle = "semanal"
 fixed_eur_day = 0.5145
 prices = { vazio = 0.1007, cheias = 0.1255, ponta = 0.2570 }
 
 [[tariff]]
-name = "fixa tri-horaria diario"
+name = "fixa tri-horaria -10% (sempre, DD+FE) diario"
 pricing = "fixa"
 option = "tri"
-cycle = "diario"  # check the offer sheet: semanal or diario
+cycle = "diario"
 fixed_eur_day = 0.5145
 prices = { vazio = 0.1007, cheias = 0.1255, ponta = 0.2570 }
 
+# Price guaranteed for 12 months. By 31 Dec 2026.
+[[tariff]]
+name = "fixa tri-horaria preco fixo a prazo (12m) semanal"
+pricing = "fixa"
+option = "tri"
+cycle = "semanal"
+fixed_eur_day = 0.5717
+prices = { vazio = 0.1962, cheias = 0.2407, ponta = 0.3435 }
 
-# --- EDP Indexada Horária (dinâmica) -----------------------------------
-#
-# fixed_eur_day = K3 0.1171 + TAR potência 0.2291 at 4.60 kVA
-# (docs/tariff-reference.md §1-2). TAR potência does not vary with the
-# option, so all four share it. tests/test_tariffs.py fails if this
-# drifts from core/prices.py.
+[[tariff]]
+name = "fixa tri-horaria preco fixo a prazo (12m) diario"
+pricing = "fixa"
+option = "tri"
+cycle = "diario"
+fixed_eur_day = 0.5717
+prices = { vazio = 0.1962, cheias = 0.2407, ponta = 0.3435 }
+
+
+# =====================================================================
+# MOBILIDADE ELETRICA - left out: needs an EV (-10% vazio) or an EDP
+# charger (-20% vazio). DD+FE, 24 months, bi-horaria only at 4,6 kVA.
+# Uncomment if you qualify. By 31 Dec 2026.
+# =====================================================================
+
+# [[tariff]]
+# name = "fixa bi-horaria mobilidade charger EDP (24m) semanal"
+# pricing = "fixa"
+# option = "bi"
+# cycle = "semanal"
+# fixed_eur_day = 0.5603
+# prices = { vazio = 0.0895, fora_de_vazio = 0.1896 }
+
+# [[tariff]]
+# name = "fixa bi-horaria mobilidade charger EDP (24m) diario"
+# pricing = "fixa"
+# option = "bi"
+# cycle = "diario"
+# fixed_eur_day = 0.5603
+# prices = { vazio = 0.0895, fora_de_vazio = 0.1896 }
+
+# [[tariff]]
+# name = "fixa bi-horaria mobilidade veiculo eletrico (24m) semanal"
+# pricing = "fixa"
+# option = "bi"
+# cycle = "semanal"
+# fixed_eur_day = 0.5603
+# prices = { vazio = 0.1007, fora_de_vazio = 0.1896 }
+
+# [[tariff]]
+# name = "fixa bi-horaria mobilidade veiculo eletrico (24m) diario"
+# pricing = "fixa"
+# option = "bi"
+# cycle = "diario"
+# fixed_eur_day = 0.5603
+# prices = { vazio = 0.1007, fora_de_vazio = 0.1896 }
+
+
+# =====================================================================
+# INDEXADA (OMIE) - horaria = "dinamica", media = "media"
+# fixed_eur_day = K3 0.1171 + TAR potencia 0.2291 at 4,6 kVA.
+# K1 1.08 (horaria) / 1.10 (media) and K2 0.0185: unchanged on today's
+# sheets. Losses: 16.4% on media; variable on horaria, modelled as 16.4%.
+# =====================================================================
 
 [[tariff]]
 name = "dinamica tri-horaria semanal"
@@ -121,20 +636,24 @@ option = "bi"
 cycle = "diario"
 fixed_eur_day = 0.3462
 
-# --- Indexada Horaria simples and Indexada Media (ADR-0012) ----------
-# Same daily fixed term as every Indexada (K3 + TAR potencia @ 4.6 kVA).
-# Media: each group at the billing window's average OMIE, K1 = 1.10.
-
 [[tariff]]
 name = "dinamica simples"
-pricing = "indexada_horaria"
+pricing = "indexada"
 option = "simples"
 fixed_eur_day = 0.3462
 
 [[tariff]]
-name = "media simples"
+name = "media tri-horaria semanal"
 pricing = "indexada_media"
-option = "simples"
+option = "tri"
+cycle = "semanal"
+fixed_eur_day = 0.3462
+
+[[tariff]]
+name = "media tri-horaria diario"
+pricing = "indexada_media"
+option = "tri"
+cycle = "diario"
 fixed_eur_day = 0.3462
 
 [[tariff]]
@@ -152,15 +671,55 @@ cycle = "diario"
 fixed_eur_day = 0.3462
 
 [[tariff]]
-name = "media tri-horaria semanal"
+name = "media simples"
 pricing = "indexada_media"
-option = "tri"
-cycle = "semanal"
+option = "simples"
 fixed_eur_day = 0.3462
 
+
+# =====================================================================
+# INDEXADA + EUR 100 credit (Campanha Credito 100 EUR)
+# EUR 10/month for 10 months: first-year average 0.3462 less 0.2227.
+# Simples and bi-horaria ONLY (T&C 3.1b), DD+FE, monthly invoice, sign up
+# by 31 Dec 2026. From the second year: the entry without the credit.
+# =====================================================================
+
 [[tariff]]
-name = "media tri-horaria diario"
-pricing = "indexada_media"
-option = "tri"
+name = "dinamica bi-horaria credito 100 EUR (1o ano) semanal"
+pricing = "indexada_horaria"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.1235
+
+[[tariff]]
+name = "dinamica bi-horaria credito 100 EUR (1o ano) diario"
+pricing = "indexada_horaria"
+option = "bi"
 cycle = "diario"
-fixed_eur_day = 0.3462
+fixed_eur_day = 0.1235
+
+[[tariff]]
+name = "dinamica simples credito 100 EUR (1o ano)"
+pricing = "indexada_horaria"
+option = "simples"
+fixed_eur_day = 0.1235
+
+[[tariff]]
+name = "media bi-horaria credito 100 EUR (1o ano) semanal"
+pricing = "indexada_media"
+option = "bi"
+cycle = "semanal"
+fixed_eur_day = 0.1235
+
+[[tariff]]
+name = "media bi-horaria credito 100 EUR (1o ano) diario"
+pricing = "indexada_media"
+option = "bi"
+cycle = "diario"
+fixed_eur_day = 0.1235
+
+[[tariff]]
+name = "media simples credito 100 EUR (1o ano)"
+pricing = "indexada_media"
+option = "simples"
+fixed_eur_day = 0.1235
