@@ -23,6 +23,7 @@ from backtest.load_omie import (
     monthly_period_averages,
     monthly_simples,
     parse_file,
+    window_period_averages,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "omie"
@@ -110,6 +111,22 @@ def test_parser_accepts_negative_prices_within_limits(tmp_path: Path) -> None:
     assert records[0].price_eur_mwh == -27.5
 
 
+def test_the_price_is_the_portuguese_column() -> None:
+    """Row 43 of this day reads 3.1 for Portugal and 0.51 for Spain."""
+    records = parse_file(FIXTURES / "marginalpdbc_20260415.1")
+    assert records[42].price_eur_mwh == 3.1
+
+
+def test_the_latest_republication_of_a_day_wins(tmp_path: Path) -> None:
+    """OMIE republishes a day under the next suffix, .10 after .9 too."""
+    row = "MARGINALPDBC;\n2026;01;15;1;{price};{price};\n*\n"
+    for suffix, value in ((1, 10.0), (9, 20.0), (10, 30.0)):
+        path = tmp_path / f"marginalpdbc_20260115.{suffix}"
+        path.write_text(row.format(price=value))
+    records = load_series(tmp_path, date(2026, 1, 15), date(2026, 1, 15))
+    assert [r.price_eur_mwh for r in records] == [30.0]
+
+
 def test_load_series_reads_a_date_range() -> None:
     """load_series globs per-day files (any version suffix) in order."""
     records = load_series(FIXTURES, date(2025, 9, 15), date(2025, 9, 15))
@@ -153,3 +170,20 @@ def test_monthly_simples_is_all_hours_weighted_mean() -> None:
         _rec(datetime(2026, 7, 15, 10, 0), 1.0, 30.0),  # ponta
     ]
     assert monthly_simples(records)[(2026, 7)] == pytest.approx(20.0)
+
+
+def test_an_hourly_record_is_split_at_the_period_boundary() -> None:
+    """
+    Winter ponta starts at 09:30: half of the 09:00 hour belongs to it.
+
+    A weekday of hourly prices, all zero except the 09:00 hour at 100:
+    ponta is 5 hours, and half an hour of them cost 100.
+    """
+    day = datetime(2026, 1, 15, tzinfo=TZ_LISBON)
+    records = [
+        _rec(day.replace(hour=h), 1.0, 100.0 if h == 9 else 0.0) for h in range(24)
+    ]
+    expected = {"ponta": 10.0, "cheias": 50.0 / 12, "vazio": 0.0}
+    assert monthly_period_averages(records)[(2026, 1)] == pytest.approx(expected)
+    window = window_period_averages(records, date(2026, 1, 15), date(2026, 1, 16))
+    assert window == pytest.approx(expected)

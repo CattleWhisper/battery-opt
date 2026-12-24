@@ -113,6 +113,25 @@ def load_series(data_dir: Path, first_day: date, last_day: date) -> list[PriceRe
     return sorted(records, key=lambda rec: rec.start)
 
 
+_QUARTER_HOURS = 0.25
+
+
+def quarter_starts(record: PriceRecord) -> list[datetime]:
+    """
+    Lisbon starts of the quarter-hours a record covers.
+
+    The tariff periods change at :15 and :30, so an hourly record does
+    not sit in one period: classify it quarter by quarter, never by its
+    start alone. Elapsed time, so DST days come out right.
+    """
+    start_utc = record.start.astimezone(UTC)
+    count = round(record.duration_hours / _QUARTER_HOURS)
+    return [
+        (start_utc + timedelta(minutes=15 * i)).astimezone(TZ_LISBON)
+        for i in range(count)
+    ]
+
+
 MonthKey = tuple[int, int]
 
 
@@ -129,9 +148,10 @@ def monthly_period_averages(
     sums: dict[tuple[MonthKey, Period], float] = defaultdict(float)
     hours: dict[tuple[MonthKey, Period], float] = defaultdict(float)
     for rec in records:
-        key = ((rec.start.year, rec.start.month), period(rec.start))
-        sums[key] += rec.price_eur_mwh * rec.duration_hours
-        hours[key] += rec.duration_hours
+        for start in quarter_starts(rec):
+            key = ((rec.start.year, rec.start.month), period(start))
+            sums[key] += rec.price_eur_mwh * _QUARTER_HOURS
+            hours[key] += _QUARTER_HOURS
     result: dict[MonthKey, dict[Period, float]] = defaultdict(dict)
     for (month, period_name), total in sums.items():
         result[month][period_name] = total / hours[(month, period_name)]
@@ -172,9 +192,10 @@ def window_period_averages(
     hours: dict[Period, float] = defaultdict(float)
     for rec in records:
         if _in_window(rec, first_day, end_day):
-            name = period(rec.start)
-            sums[name] += rec.price_eur_mwh * rec.duration_hours
-            hours[name] += rec.duration_hours
+            for start in quarter_starts(rec):
+                name = period(start)
+                sums[name] += rec.price_eur_mwh * _QUARTER_HOURS
+                hours[name] += _QUARTER_HOURS
     return {name: sums[name] / hours[name] for name in sums}
 
 

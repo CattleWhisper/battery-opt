@@ -47,20 +47,16 @@ VALIDATED_MONTHS = sorted(key for key in WEEKLY_MA30 if key != (2025, 9))
 # Reference values our pipeline cannot reproduce within 2% under the
 # uniform billing-window convention. Each is pinned to the computed
 # value so any pipeline regression still fails loudly.
-#   (2025, 10) ponta: ref 24.09 vs computed 18.46 over Sep 2 - Oct 1.
-#     DIAGNOSED (backtest/diagnose_oct25_ponta.py, findings.md): no
-#     season treatment over either candidate window reproduces 24.09;
-#     it matches a trailing 30-day window ending ~6-7 Oct while the
-#     row's vazio matches [Sep 2, Oct 2) exactly. The reference row
-#     mixes sampling dates; the reference cell is the artifact and
-#     the calendar is correct. Do not change the calendar.
+#   (2025, 10) ponta is NOT one of them any more: the 18.46 once
+#     pinned here came from classifying each hourly record of
+#     September 2025 by its first minute. Split into quarters, the
+#     window gives the reference's 24.09 (findings.md, 2026-12-24).
 #   (2026, 3) vazio: ref 6.37 matches [Feb 2, Mar 1) - the reference
 #     window excluded Mar 1 (computed there: 6.43, -0.9%). Absolute
 #     gap under the uniform window is 0.69 EUR/MWh.
 #   (2026, 4) cheias, (2026, 8) cheias/ponta: window-edge differences
 #     of 2.2-4.5%.
 KNOWN_DEVIATIONS: dict[tuple[tuple[int, int], str], float] = {
-    ((2025, 10), "ponta"): 18.46,
     ((2026, 3), "vazio"): 7.06,
     ((2026, 4), "cheias"): 38.43,
     ((2026, 8), "cheias"): 108.84,

@@ -17,8 +17,12 @@ ponta average under three season treatments over BOTH windows:
 
 Not a test: run manually with
   PYTHONPATH=. .venv/bin/python backtest/diagnose_oct25_ponta.py
-Conclusion recorded in docs/findings.md; the pinned value in
-tests/test_omie_validation.py stays.
+
+Outcome (2026-12-24): none of the hypotheses above was the cause. The
+18.46 came from classifying each HOURLY record of September 2025 by
+its first minute; this script did the same, so it could not find it.
+It now classifies quarter by quarter, and the anchored window gives
+the reference's 24.09 under the calendar as it is.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from backtest.load_omie import DATA_DIR, PriceRecord, load_series
+from backtest.load_omie import DATA_DIR, PriceRecord, load_series, quarter_starts
 from custom_components.battery_opt.core.calendar import CALENDARS, season
 
 TZ_LISBON = ZoneInfo("Europe/Lisbon")
@@ -58,12 +62,14 @@ def ponta_average(
     for rec in records:
         if not lo.timestamp() <= rec.start.timestamp() < hi.timestamp():
             continue
-        season_name = season(rec.start.date()) if treatment == "calendar" else treatment
-        spans = TABLE[season_name][_day_class(rec.start.date())]
-        minute = rec.start.hour * 60 + rec.start.minute
-        if any(s <= minute < e for s, e, name in spans if name == "ponta"):
-            total += rec.price_eur_mwh * rec.duration_hours
-            hours += rec.duration_hours
+        for start in quarter_starts(rec):
+            day = start.date()
+            season_name = season(day) if treatment == "calendar" else treatment
+            spans = TABLE[season_name][_day_class(day)]
+            minute = start.hour * 60 + start.minute
+            if any(s <= minute < e for s, e, name in spans if name == "ponta"):
+                total += rec.price_eur_mwh * 0.25
+                hours += 0.25
     return total / hours
 
 

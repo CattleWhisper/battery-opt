@@ -11,7 +11,7 @@ test, gated on the local OMIE download.
 
 import csv
 import dataclasses
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -21,11 +21,13 @@ from backtest.load_omie import PriceRecord
 from backtest.report import DayResult, annualize, season_weights, write_csv
 from backtest.run import (
     group_by_local_day,
+    horaria_price_model,
     media_price_model,
     simulate,
     to_hourly,
 )
 from custom_components.battery_opt.core.plan import BatteryParams
+from custom_components.battery_opt.core.prices import K1_HORARIA, price
 
 TZ_LISBON = ZoneInfo("Europe/Lisbon")
 PARAMS = BatteryParams()
@@ -96,9 +98,11 @@ def test_simulate_handles_negative_prices() -> None:
     records = _day_records(day, omie_eur_mwh=-45.0)
     results = simulate([(day, records)], "greedy", PARAMS)
     assert results[0].consumption_kwh == pytest.approx(24.96)
-    # Delivered vazio price at OMIE -45 is negative; base cost may be
-    # negative in parts — the harness must not clamp it.
-    assert results[0].base_cost_eur < 5.0
+    # Delivered vazio price at OMIE -45 is negative: the harness must
+    # not clamp it, nor the OMIE price behind it.
+    delivered = [price(-45.0, record.start) for record in records]
+    assert min(delivered) < 0
+    assert results[0].base_cost_eur == pytest.approx(sum(delivered) * 0.26)
 
 
 def test_season_weights_sum_to_a_year() -> None:
@@ -221,6 +225,48 @@ def test_plan_wear_prunes_cycles_but_savings_use_true_wear() -> None:
     assert pruned[0].discharge_kwh < unlimited[0].discharge_kwh
     # Both evaluated at the true wear: the pruned run keeps most value.
     assert 0 < pruned[0].saving_eur <= unlimited[0].saving_eur
+    # The same plan booked at the planning wear is worth less, by the
+    # difference in wear on every kWh discharged.
+    dear_wear = dataclasses.replace(PARAMS, wear_cost_eur_kwh=0.10)
+    planned = simulate([(day, records)], "greedy", dear_wear)[0]
+    assert planned.discharge_kwh == pytest.approx(pruned[0].discharge_kwh)
+    assert pruned[0].saving_eur == pytest.approx(
+        planned.saving_eur + (0.10 - 0.020) * pruned[0].discharge_kwh
+    )
+
+
+def test_the_billed_cost_leaves_wear_out_and_cycles_count_battery_side() -> None:
+    """Wear is not on the invoice; a cycle is energy leaving the cells."""
+    day = date(2026, 1, 15)
+    result = simulate([(day, _day_records(day))], "greedy", PARAMS)[0]
+    assert result.discharge_kwh > 0
+    billed_saving = result.saving_eur + 0.020 * result.discharge_kwh
+    assert result.cost_eur == pytest.approx(result.base_cost_eur - billed_saving)
+    assert result.discharge_battery_kwh == pytest.approx(
+        result.discharge_kwh / PARAMS.eta_one_way
+    )
+
+
+def test_media_windows_run_from_day_2_to_day_2() -> None:
+    """
+    The 1st still belongs to the previous month's window, January too.
+
+    Three days at different OMIE levels: 31 Dec and 1 Jan share the
+    window [2 Dec, 2 Jan) and its average; 2 Jan opens the next one.
+    """
+    days = [date(2025, 12, 31), date(2026, 1, 1), date(2026, 1, 2)]
+    records = [
+        record
+        for day, omie in zip(days, (40.0, 80.0, 20.0), strict=True)
+        for record in _day_records(day, omie)
+    ]
+    model = media_price_model(records, k1=1.10)
+    at_3am = [model(records[96 * i + 12]) for i in range(3)]  # vazio every day
+
+    def vazio(omie: float) -> float:
+        return omie / 1000 * 1.164 * 1.10 + 0.0185 + 0.0158
+
+    assert at_3am == pytest.approx([vazio(60.0), vazio(60.0), vazio(20.0)])
 
 
 def test_greedy_chain_carries_no_stale_soc_between_runs() -> None:
@@ -271,3 +317,40 @@ def test_simulate_respects_capacity_parameter() -> None:
     assert sum(r.charge_kwh for r in big_results) > sum(
         r.charge_kwh for r in small_results
     )
+
+
+def test_an_hourly_price_carries_the_tar_of_each_of_its_quarters() -> None:
+    """Winter ponta starts at 09:30: the 09:00 hour is half cheias."""
+    start = datetime(2026, 1, 15, 9, tzinfo=TZ_LISBON)
+    hour = PriceRecord(start=start, duration_hours=1.0, price_eur_mwh=50.0)
+    quarters = [price(50.0, start + timedelta(minutes=15 * i)) for i in range(4)]
+    assert quarters[0] < quarters[3]
+    assert horaria_price_model()(hour) == pytest.approx(sum(quarters) / 4)
+    media = media_price_model(_day_records(date(2026, 1, 15), 50.0), k1=K1_HORARIA)
+    assert media(hour) == pytest.approx(sum(quarters) / 4)
+
+
+def test_hourly_resolution_keeps_the_cost_of_a_flat_load() -> None:
+    """Averaging prices over the hour cannot change what a flat load pays."""
+    days = [(date(2026, 1, 15), _day_records(date(2026, 1, 15)))]
+    hourly = [(day, to_hourly(records)) for day, records in days]
+    native_cost = simulate(days, "none", PARAMS)[0].base_cost_eur
+    assert simulate(hourly, "none", PARAMS)[0].base_cost_eur == pytest.approx(
+        native_cost
+    )
+
+
+def test_hourly_resolution_keeps_both_passes_of_the_repeated_hour() -> None:
+    """The 25-hour day has 25 hours, each one hour long."""
+    midnight = datetime(2025, 10, 26, tzinfo=TZ_LISBON).astimezone(UTC)
+    records = [
+        PriceRecord(
+            start=(midnight + timedelta(minutes=15 * i)).astimezone(TZ_LISBON),
+            duration_hours=0.25,
+            price_eur_mwh=float(i // 4),
+        )
+        for i in range(100)
+    ]
+    hourly = to_hourly(records)
+    assert [r.duration_hours for r in hourly] == [1.0] * 25
+    assert [r.price_eur_mwh for r in hourly] == [float(h) for h in range(25)]

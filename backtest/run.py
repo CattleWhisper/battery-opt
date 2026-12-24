@@ -36,7 +36,8 @@ import dataclasses
 import sys
 import time
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
+from math import fsum
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -44,6 +45,7 @@ from backtest.load_omie import (
     DATA_DIR,
     PriceRecord,
     load_series,
+    quarter_starts,
     window_period_averages,
 )
 from backtest.report import DayResult, annualize, write_csv
@@ -86,7 +88,10 @@ def horaria_price_model(k1: float = K1_HORARIA) -> PriceModel:
     """Indexada Horária: each interval at its own OMIE price."""
 
     def model(record: PriceRecord) -> float:
-        return price(record.price_eur_mwh, record.start, k1=k1)
+        # The TAR changes at :15 and :30: an hourly record pays the
+        # mean of its quarters, not the TAR of its first minute.
+        starts = quarter_starts(record)
+        return fsum(price(record.price_eur_mwh, s, k1=k1) for s in starts) / len(starts)
 
     return model
 
@@ -111,8 +116,10 @@ def media_price_model(records: list[PriceRecord], k1: float) -> PriceModel:
         window = window_of(record.start.date())
         if window not in averages:
             averages[window] = window_period_averages(records, *window)
-        omie_avg = averages[window][period(record.start)]
-        return price(omie_avg, record.start, k1=k1)
+        starts = quarter_starts(record)
+        return fsum(price(averages[window][period(s)], s, k1=k1) for s in starts) / len(
+            starts
+        )
 
     return model
 
@@ -161,9 +168,11 @@ def to_hourly(day_records: list[PriceRecord]) -> list[PriceRecord]:
     Quantifies what quarter-hourly resolution is worth: the same day
     replayed as if only hourly prices existed.
     """
-    by_hour: dict[tuple[date, int], list[PriceRecord]] = defaultdict(list)
+    # Real hours: the clock hour repeats on the autumn DST day.
+    by_hour: dict[datetime, list[PriceRecord]] = defaultdict(list)
     for record in day_records:
-        by_hour[(record.start.date(), record.start.hour)].append(record)
+        hour = record.start.astimezone(UTC).replace(minute=0)
+        by_hour[hour].append(record)
     hourly = []
     for chunk in by_hour.values():
         total_hours = sum(r.duration_hours for r in chunk)

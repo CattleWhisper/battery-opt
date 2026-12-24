@@ -43,12 +43,12 @@ not calendar months. Discovered empirically; under it:
   periods**, and Oct-25 vazio, Feb-26 vazio and Mar-26 ponta are exact.
   This jointly proves the parsing, the Madrid→Lisbon mapping, the PT
   price column, and the tri-horária weekly calendar over real data.
-- 28 of 33 weekly-table values fall within the 2% tolerance.
-- Five values deviate and are pinned in `tests/test_omie_validation.py`
+- 29 of 33 weekly-table values fall within the 2% tolerance.
+- Four values deviate and are pinned in `tests/test_omie_validation.py`
   as known deviations rather than hidden by a looser tolerance:
-  - **(2025-10) ponta**: ref 24.09 vs computed 18.46 (−23%). Diagnosed
-    — see "Oct-2025 ponta diagnostic" below. The reference cell is the
-    artifact; the implementation is correct.
+  - ~~**(2025-10) ponta**: ref 24.09 vs computed 18.46 (−23%)~~ —
+    **was a pipeline bug, fixed 2026-12-24**; the row now reproduces
+    exactly. See "Oct-2025 ponta diagnostic" below.
   - **(2026-03) vazio and simples**: the reference's March window
     excluded Mar 1 (vazio 6.43 vs ref 6.37 without it). February is
     the year's cheapest month, so one March day moves the mean 5–10%.
@@ -60,6 +60,21 @@ not calendar months. Discovered empirically; under it:
   above).
 
 ### Oct-2025 ponta diagnostic (Fix 2, Checkpoint A review)
+
+> **Superseded 2026-12-24 — the conclusion below was wrong.** The
+> reference cell is right and the pipeline was wrong. September 2025
+> is hourly data, and each hourly record was put in the tariff period
+> of its first minute. Ponta starts at 09:15 and ends at 12:15 in
+> summer, so the 09:00 hour (45 minutes of ponta) counted as cheias
+> and the 12:00 hour (15 minutes of ponta) counted as ponta in full.
+> Classifying each hour quarter by quarter
+> (`backtest.load_omie.quarter_starts`) gives ponta **24.09** and
+> cheias **66.92** over [Sep 2, Oct 2) — the reference row, exactly —
+> with vazio unchanged at 67.11. The pin on 18.46 is gone and the
+> calendar was never at fault. The same error put the TAR of the
+> first minute on every hourly price (`--resolution hourly`, and the
+> Sep-2025 run): see the note under "Side measurements". The text
+> below is kept as the record of the original reasoning.
 
 `backtest/diagnose_oct25_ponta.py` computed the row's ponta under
 three season treatments over both candidate windows:
@@ -229,6 +244,16 @@ unless noted. Sep-2025 (hourly-only data) is reported separately.
   319.73 with prices degraded to hourly means). Sep-2025 being
   hourly-only is therefore immaterial; hourly fallbacks in
   production would cost ~2% of the saving.
+  - *Correction 2026-12-24:* hourly prices used to carry the TAR of
+    the hour's first minute (4 h of ponta TAR on a winter weekday
+    instead of 5), so this figure mixed price resolution with a
+    misplaced TAR, and so did the Sep-2025 line below. With each
+    hourly price now paying the mean TAR of its quarters, and the
+    exact optimiser, the comparison reads €358.87 native vs €337.12
+    hourly: **~€21.75/yr, 6% of the saving** (it was €334.14 hourly
+    before the fix). The no-battery cost is now identical in both
+    modes, as it must be for a flat load. The headline figures use
+    quarter-hourly data and did not move.
 - **Sep-2025 (hourly data, separate):** greedy €0.70/day vs static
   €0.39/day excl. VAT — consistent with the main window's ratio.
 - **Day boundary (open question #4): not material.** Re-planning on
