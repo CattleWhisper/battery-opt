@@ -128,10 +128,19 @@ Supervised, battery between 40% and 80%, watching the meter.
       note `sensor.battery_opt_discharge_cap_writes_today` for a week
 - [ ] Mode on, limit about 500 W above the idle load: switch on a 2 kW
       appliance. Import returns to the limit; note the seconds
-- [ ] Switch the appliance off: support ends after about a minute and
-      charging starts without passing the limit
+- [ ] Switch the appliance off: support ends after about a minute. In a
+      planned charge quarter charging starts without passing the limit;
+      in a planned hold quarter the battery rests (ADR-0014)
 - [ ] Mode off: battery follows the plan, `max_discharge_power` reads
       2500 W
+
+## Held charge (ADR-0014) — first day on a fixed or Média tariff
+
+- [ ] `sensor.battery_opt_plan`'s `schedule` charges through the whole
+      low-price period (0:00 to 24:00 on a flat tariff)
+- [ ] With the power-limit mode off for a day, the battery stays in
+      `charge` through that period and its charge stays at 99% or more
+- [ ] It stays in `charge` across midnight, still aiming at 100%
 
 ## Ongoing / calendar-driven
 

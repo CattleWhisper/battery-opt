@@ -24,6 +24,8 @@ import pytest
 from custom_components.battery_opt.charge_loop import ChargePowerLoop
 from custom_components.battery_opt.core.calendar import TZ_PORTUGAL, quarter_index
 from custom_components.battery_opt.core.plan import BatteryParams, Plan
+from custom_components.battery_opt.core.prices import tri_table
+from custom_components.battery_opt.core.tariff import Tariff
 from custom_components.battery_opt.driver import (
     DriverError,
     DriverUnavailableError,
@@ -792,17 +794,93 @@ def test_excess_is_capped_before_anti_feed_engages(ups: bool) -> None:  # noqa: 
     assert executor.last_action == "discharge"
 
 
-def test_spare_power_charges_to_full_in_a_hold_quarter() -> None:
-    """Below the limit the battery refills, then follows the headroom."""
+def test_spare_power_charges_in_a_charge_quarter() -> None:
+    """Below the limit the planned charge follows the headroom."""
     driver = FakeDriver()
     executor, limiter, clock = _limited(driver)
     _see(limiter, clock, 1200.0)
-    asyncio.run(executor.tick(HOLD_AT))
+    asyncio.run(executor.tick(CHARGE_AT))
     assert driver.calls[-1] == ("set_state", ("charge", 1800.0, 100.0))
     assert executor.limit_charging is True
     _see(limiter, clock, 1500.0, charge_w=1800.0)
-    asyncio.run(executor.tick(HOLD_AT))
+    asyncio.run(executor.tick(CHARGE_AT))
     assert driver.calls[-1] == ("set_charge_power", 1500.0)
+
+
+def test_spare_power_is_left_alone_in_a_hold_quarter() -> None:
+    """Support ends in HOLD: the refill waits for the cheap period."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver)
+    _see(limiter, clock, 4300.0)
+    asyncio.run(executor.tick(HOLD_AT))
+    clock[0] += 61
+    _see(limiter, clock, 1200.0)
+    asyncio.run(executor.tick(HOLD_AT))
+    assert driver.calls[-1] == ("set_state", ("hold", None, None))
+    assert executor.last_action == "hold"
+
+
+def test_the_limiter_stops_at_the_plans_target() -> None:
+    """Charging under the limit buys no more than the plan asked for."""
+    driver = FakeDriver()
+    clock = [1000.0]
+    executor = BatteryOptExecutor(
+        driver=driver,
+        get_params=lambda: PARAMS,
+        dynamic_enabled=True,
+        get_dynamic_plan=lambda: _dynamic_payload(date(2026, 1, 15)),
+    )
+    limiter = PowerLimiter(lambda: clock[0], p_max_w=2500.0)
+    limiter.limit_w = 3000.0
+    limiter.enabled = True
+    executor.power_limiter = limiter
+    _see(limiter, clock, 1200.0)
+    asyncio.run(executor.tick(CHARGE_AT))
+    state, watts, target = driver.calls[-1][1]
+    assert (state, watts) == ("charge", 1800.0)
+    assert 60.0 < target < 75.0  # one planned hour, as in the test below
+
+
+def test_a_window_that_runs_past_midnight_targets_a_full_battery() -> None:
+    """
+    The target is written once, on entry, and the charge does not stop at 0:00.
+
+    22:00-24:00 alone would end near 60%, and tomorrow's part of the
+    same window would then be stuck there.
+    """
+    charge = [0.0] * 88 + [500.0] * 8
+    published = dataclasses.replace(
+        _dynamic_payload(date(2026, 1, 15)),
+        plan=Plan(charge_w=tuple(charge), discharge_w=(0.0,) * 96),
+    )
+    driver = FakeDriver()
+    executor = BatteryOptExecutor(
+        driver=driver,
+        get_params=lambda: PARAMS,
+        dynamic_enabled=True,
+        get_dynamic_plan=lambda: published,
+    )
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 22, 0)))
+    assert driver.calls == [("set_state", ("charge", 2000.0, 100.0))]
+
+
+@pytest.mark.parametrize("dynamic_enabled", [False, True])
+def test_a_battery_measured_full_still_actuates(dynamic_enabled: bool) -> None:  # noqa: FBT001
+    """100% at midnight on a fixed tariff: holding must not fail C-5."""
+    tri = Tariff(
+        pricing="fixa", option="tri", energy_by_period=tri_table(0.11, 0.14, 0.28)
+    )
+    driver = FakeDriver()
+    executor = BatteryOptExecutor(
+        driver=driver,
+        get_params=lambda: PARAMS,
+        get_measured_start_soc=lambda _day: PARAMS.cap_usable_kwh,
+        dynamic_enabled=dynamic_enabled,
+        tariff=tri,
+    )
+    asyncio.run(executor.tick(datetime(2026, 1, 15, 3, 0)))
+    assert executor.healthy is True
+    assert driver.calls == [("set_state", ("charge", 2000.0, 100.0))]
 
 
 def test_steady_readings_write_nothing() -> None:
@@ -887,7 +965,7 @@ def test_planned_discharge_is_uncapped() -> None:
 
 
 def test_handing_a_charge_back_restores_the_plans_target() -> None:
-    """The limiter charges to 100%; the plan's own entry is replayed."""
+    """The loop's setpoint takes over through a full new CHARGE entry."""
     driver = FakeDriver()
     executor, limiter, clock = _limited(driver)
     _see(limiter, clock, 1200.0)
@@ -914,11 +992,11 @@ def test_a_failed_setpoint_is_written_again() -> None:
     driver = SetpointFails()
     executor, limiter, clock = _limited(driver)
     _see(limiter, clock, 1200.0)
-    asyncio.run(executor.tick(HOLD_AT))
+    asyncio.run(executor.tick(CHARGE_AT))
     driver.fail = True
     _see(limiter, clock, 1500.0, charge_w=1800.0)
-    asyncio.run(executor.tick(HOLD_AT))
-    asyncio.run(executor.tick(HOLD_AT))
+    asyncio.run(executor.tick(CHARGE_AT))
+    asyncio.run(executor.tick(CHARGE_AT))
     assert driver.calls[-2:] == [
         ("set_state", ("hold", None, None)),
         ("set_state", ("charge", 1500.0, 100.0)),

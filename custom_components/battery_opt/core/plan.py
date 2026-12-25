@@ -47,6 +47,13 @@ _EPS = 1e-6
 # far below anything physical.
 ARMED_CHARGE_KWH = 1e-5
 
+# Modelling headroom held back from usable capacity so every interval
+# of a charge window can be armed without the SoC trajectory crossing
+# C-5. 1e-3 kWh covers 100 armed intervals — a DST-long day, the most
+# a 15-minute plan can hold — and is 1 Wh, three orders of magnitude
+# below anything the pack can resolve.
+ARMING_HEADROOM_KWH = 1e-3
+
 
 @dataclass(frozen=True)
 class BatteryParams:
@@ -105,6 +112,18 @@ class Plan:
         return len(self.charge_w)
 
 
+def armable_soc_kwh(soc_kwh: float, params: BatteryParams) -> float:
+    """
+    Clamp a start SoC so that a whole day can be armed on top of it.
+
+    Without the upper clamp a genuinely full battery would fail C-5 on
+    its first armed interval, and the executor refuses invalid plans.
+    The floor wins if a battery has less usable range than the headroom.
+    """
+    ceiling = params.cap_usable_kwh - ARMING_HEADROOM_KWH
+    return max(params.cap_min_kwh, min(soc_kwh, ceiling))
+
+
 def soc_trajectory(
     plan: Plan,
     params: BatteryParams,
@@ -117,8 +136,9 @@ def soc_trajectory(
     C-6: SoC[i+1] = SoC[i] + charge_e*eta_c - discharge_e/eta_d.
 
     With `include_self_discharge` the measured standby drain
-    (`params.self_discharge_w`) is additionally subtracted each
-    interval, and every boundary clamps at the reserve floor: the
+    (`params.self_discharge_w`) is additionally subtracted in each
+    interval that does not charge — in CHARGE the firmware makes the
+    loss up (ADR-0014) — and every boundary clamps at the floor: the
     drained trajectory models the battery DEFENDING its floor
     (firmware cutoff, ADR-0008) — neither the drain itself nor a
     discharge the drain has starved shows below `cap_min_kwh`.
@@ -137,7 +157,8 @@ def soc_trajectory(
         delta = charge * dt / 1000 * eta - discharge * dt / 1000 / eta
         after_flows = soc[-1] + delta
         if include_self_discharge:
-            after_flows = max(params.cap_min_kwh, after_flows - drain_kwh)
+            lost = 0.0 if charge > 0 else drain_kwh
+            after_flows = max(params.cap_min_kwh, after_flows - lost)
         soc.append(after_flows)
     return soc
 

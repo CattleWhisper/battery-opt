@@ -225,7 +225,11 @@ def test_a_winter_day_serves_both_pontas() -> None:
 
 
 def _best_saving(
-    prices: list[float], steps: list[tuple[int, int]], room: int, params: BatteryParams
+    prices: list[float],
+    steps: list[tuple[int, int]],
+    room: int,
+    params: BatteryParams,
+    end_value: float = 0.0,
 ) -> float:
     """
     Try every plan that moves whole kWh in and out of the battery.
@@ -247,7 +251,7 @@ def _best_saving(
                 key = soc + move
                 reached[key] = max(reached.get(key, -1e9), saving + cash)
         best = reached
-    return max(best.values())
+    return max(saving + end_value * soc for soc, saving in best.items())
 
 
 def test_property_no_plan_saves_more() -> None:
@@ -278,6 +282,36 @@ def test_property_no_plan_saves_more() -> None:
         assert validate_plan(result.plan, load, [0.0] * n, params) == []
         best = _best_saving(prices, [(most_in, out) for out in most_out], room, params)
         assert result.forecast_saving_eur == pytest.approx(best, abs=1e-4), seed
+
+
+@pytest.mark.parametrize("end_value", [0.0, 0.11, 0.3])
+def test_property_no_plan_is_worth_more_with_an_end_value(end_value: float) -> None:
+    """PROPERTY: still the best plan when stored energy keeps its value."""
+    for seed in range(200):
+        rng = random.Random(seed)
+        n = rng.randint(2, 10)
+        room = rng.randint(1, 5)
+        params = BatteryParams(
+            cap_min_kwh=1.0,
+            cap_usable_kwh=1.0 + room,
+            soc_start_kwh=1.0 + rng.randint(0, room),
+            p_usable_w=1e6,
+            p_discharge_max_w=1e6,
+            wear_cost_eur_kwh=rng.choice([0.0, 0.0467]),
+            interval_hours=1.0,
+        )
+        eta = params.eta_one_way
+        most_in = rng.randint(1, 3)
+        params = dataclasses.replace(params, p_charge_max_w=most_in * 1000 / eta)
+        prices = [rng.choice([0.05, 0.1, 0.12, 0.2, 0.35]) for _ in range(n)]
+        steps = [(most_in, rng.randint(0, 3)) for _ in range(n)]
+        load = [out * eta * 1000 for _, out in steps]
+        idle = [0.0] * n
+        result = solve(prices, load, idle, params, end_value=end_value)
+        left = soc_trajectory(result.plan, params)[-1] - params.cap_min_kwh
+        best = _best_saving(prices, steps, room, params, end_value)
+        worth = result.forecast_saving_eur + end_value * left
+        assert worth == pytest.approx(best, abs=1e-4), seed
 
 
 def test_equal_prices_charge_early() -> None:

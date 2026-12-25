@@ -15,18 +15,27 @@ The greedy it replaced filled the battery overnight for the evening
 ponta, which left no room to serve the winter morning one: EUR 32/yr.
 The names `greedy` elsewhere in the project now mean this plan.
 
-Energy left at the end of the day has no value here, so energy already
-stored at its start is used wherever the price beats the wear cost.
+Energy left at the end of the day has no value in `solve`, so energy
+already stored at its start is used wherever the price beats the wear
+cost. `solve_held` (ADR-0014) values it at what it costs to buy again.
 A negative delivered price (never seen: K2 and the TAR are added) would
 charge even with no use ahead, since that energy is paid for.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .plan import ARMED_CHARGE_KWH, BatteryParams, Plan, saving_vs_no_cycling
+from .cheap_period import hold_charge, lowest_priced
+from .plan import (
+    ARMED_CHARGE_KWH,
+    ARMING_HEADROOM_KWH,
+    BatteryParams,
+    Plan,
+    saving_vs_no_cycling,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -57,6 +66,7 @@ class _DayState:
     charge_cap: list[float]  # most grid kWh in, C-3
     charge_e: list[float]
     discharge_e: list[float]
+    end_value: float = 0.0  # EUR per kWh still stored at midnight
 
 
 def _initial_state(
@@ -97,7 +107,7 @@ def _worth_after(state: _DayState) -> list[_Steps]:
     params = state.params
     eta = params.eta_one_way
     room = params.cap_usable_kwh - params.cap_min_kwh
-    steps: _Steps = [(0.0, room)]
+    steps: _Steps = [(state.end_value, room)]
     worth: list[_Steps] = []
     for i in range(len(state.prices) - 1, -1, -1):
         worth.append(steps)
@@ -222,18 +232,55 @@ def _arm_charge_extensions(state: _DayState) -> None:
                 break
 
 
-def solve(
+def solve_held(
     prices: Sequence[float],
     load_w: Sequence[float],
     solar_w: Sequence[float],
     params: BatteryParams,
 ) -> SolveResult:
-    """Compute the day's plan for the given per-interval prices (EUR/kWh)."""
+    """
+    Plan a day that is held charged at its lowest price (ADR-0014).
+
+    The low price comes back every day, so energy left at midnight is
+    worth what it costs to buy then. With that value the exact solve
+    fills the battery in the low-price period, never discharges in it,
+    and never sells at a price that does not pay for the refill. The
+    quarters it leaves idle there are then held in CHARGE.
+
+    `params` needs a start SoC that leaves the arming headroom
+    (`armable_soc_kwh`).
+    """
+    cheap = lowest_priced(prices)
+    lowest = max(p for p, low in zip(prices, cheap, strict=True) if low)
+    end_value, _ = _buy_and_sell(lowest, params)
+    room_kept = dataclasses.replace(
+        params, cap_usable_kwh=params.cap_usable_kwh - ARMING_HEADROOM_KWH
+    )
+    solved = solve(prices, load_w, solar_w, room_kept, end_value=end_value)
+    plan = hold_charge(solved.plan, cheap, load_w, params)
+    return SolveResult(plan, saving_vs_no_cycling(plan, prices, params))
+
+
+def solve(
+    prices: Sequence[float],
+    load_w: Sequence[float],
+    solar_w: Sequence[float],
+    params: BatteryParams,
+    *,
+    end_value: float = 0.0,
+) -> SolveResult:
+    """
+    Compute the day's plan for the given per-interval prices (EUR/kWh).
+
+    `end_value` is what one kWh still stored at midnight is worth. It
+    steers the plan and is not part of the forecast saving.
+    """
     n = len(prices)
     if len(load_w) != n or len(solar_w) != n:
         msg = f"length mismatch: prices {n}, load {len(load_w)}, solar {len(solar_w)}"
         raise ValueError(msg)
     state = _initial_state(prices, load_w, solar_w, params)
+    state.end_value = end_value
     _allocate(state)
     _arm_charge_extensions(state)
     dt = params.interval_hours

@@ -113,6 +113,17 @@ class Tariff:
         return self.indexed
 
     @property
+    def is_dynamic(self) -> bool:
+        """
+        True when each quarter has its own market price (Horária only).
+
+        Fixa and Média charge one price per period, so their low-price
+        period is known and the battery is held charged through all of
+        it (ADR-0014).
+        """
+        return self.pricing == "indexada_horaria"
+
+    @property
     def is_flat(self) -> bool:
         """
         True when every quarter of a day costs the same.
@@ -121,7 +132,7 @@ class Tariff:
         so the battery is held as backup (UPS mode, ADR-0011/0012).
         Horária simples is NOT flat — OMIE still moves every quarter.
         """
-        return self.option == "simples" and self.pricing != "indexada_horaria"
+        return self.option == "simples" and not self.is_dynamic
 
     # --- periods --------------------------------------------------------
 

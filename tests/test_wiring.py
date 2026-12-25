@@ -469,14 +469,17 @@ async def test_the_soc_forecast_follows_the_real_hours_on_a_dst_day(
     """The hour that repeats in October moves the clock, not the plan."""
     monkeypatch.setattr("tests.test_wiring.DAY", "2026-10-25")
     entry, _ = await _setup(hass, freezer, "00:50")
+    # Start the day at the floor: the battery is still filling at quarter
+    # 5 (the wall clock's) and full by quarter 9 (the right one).
+    coordinator = entry.runtime_data.coordinator
+    coordinator._midnight_soc = {"date": "2026-10-25", "soc_kwh": 1.35}  # noqa: SLF001
+    entry.runtime_data.executor.plan_day = None  # build the day again
     await _at(hass, freezer, "01:00")  # the second 01:00: two hours in
     trajectory = entry.runtime_data.executor.planned_soc_trajectory()
     assert len(trajectory) == 101
-    # A Sunday only loses standby drain, 0.1% of charge a quarter: enough
-    # to tell quarter 9 (right) from quarter 5 (the wall clock's).
-    capacity = entry.runtime_data.coordinator.battery_params.cap_usable_kwh
+    capacity = coordinator.battery_params.cap_usable_kwh
     right, wrong = (round(trajectory[i] / capacity * 100, 1) for i in (9, 5))
-    assert right < wrong
+    assert right > wrong + 10.0
     state = hass.states.get("sensor.battery_opt_soc_forecast")
     assert state.attributes["source"] == "executor"
     assert float(state.state) == right

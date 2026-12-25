@@ -215,6 +215,113 @@ async def test_horaria_simples_still_arbitrages_omie(
     assert hass.states.get(PLAN).attributes["ups_mode"] is False
 
 
+# --- held charge through the low-price period (ADR-0014) -------------------
+
+
+def _charging(watts: list[float]) -> list[int]:
+    return [i for i, w in enumerate(watts) if w > 0]
+
+
+async def test_fixa_simples_stays_in_charge_all_day(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Every quarter costs the same: CHARGE from 0:00 to 24:00, both days."""
+    freezer.move_to(WINTER_WEDNESDAY)
+    entry = await _setup(hass, {**PARAMETERS, **FIXA_SIMPLES}, omie=False)
+    data = entry.runtime_data.coordinator.data
+    for key in ("plan_charge_w", "tomorrow_charge_w"):
+        assert _charging(data[key]) == list(range(96)), key
+    # Held, the battery does not drain: the forecast ends the day full.
+    assert data["plan_soc_kwh"][-1] == pytest.approx(5.0, abs=0.01)
+    schedule = hass.states.get(PLAN).attributes["schedule"]
+    assert schedule[0]["start"].startswith("2026-01-14T00:00")
+    assert schedule[-1]["end"].startswith("2026-01-16T00:00")
+
+
+@pytest.mark.parametrize("measured_kwh", [None, 5.0])
+async def test_fixa_tri_holds_vazio_and_still_sells_ponta(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, measured_kwh: float | None
+) -> None:
+    """All of vazio in CHARGE, ponta served, even from a full battery."""
+    freezer.move_to(WINTER_WEDNESDAY)
+    entry = await _setup(hass, {**PARAMETERS, **FIXA_TRI}, omie=False)
+    coordinator = entry.runtime_data.coordinator
+    if measured_kwh is not None:
+        coordinator._midnight_soc = {  # noqa: SLF001 - ADR-0010's record
+            "date": "2026-01-14",
+            "soc_kwh": measured_kwh,
+        }
+        coordinator._greedy_day = None  # noqa: SLF001
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+    data = coordinator.data
+    assert data["fallback"] is None
+    vazio = list(range(28))
+    for key in (
+        "plan_charge_w",
+        "static_charge_w",
+        "tomorrow_charge_w",
+        "tomorrow_static_charge_w",
+    ):
+        assert set(vazio) <= set(_charging(data[key])), key
+    prices = data["prices_eur_kwh"]
+    sold = {prices[i] for i in _charging(data["plan_discharge_w"])}
+    assert sold == {0.2856}
+
+
+async def test_fixa_tri_is_held_on_a_day_with_nothing_to_serve(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A weekly Sunday is all vazio: the optimiser fills and holds it."""
+    freezer.move_to("2026-01-18T09:00:00+00:00")
+    entry = await _setup(hass, {**PARAMETERS, **FIXA_TRI}, omie=False)
+    data = entry.runtime_data.coordinator.data
+    assert _charging(data["plan_charge_w"]) == list(range(96))
+    assert data["plan_soc_kwh"][-1] == pytest.approx(5.0, abs=0.01)
+
+
+async def test_media_holds_its_cheapest_group(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Owner 2026-12-24: Média counts as a tariff that is not dynamic."""
+    freezer.move_to(WINTER_WEDNESDAY)
+    entry = await _setup(
+        hass,
+        {
+            **PARAMETERS,
+            CONF_TARIFF_PRICING: "indexada_media",
+            CONF_TARIFF_OPTION: "tri",
+            CONF_TARIFF_CYCLE: "semanal",
+        },
+    )
+    data = entry.runtime_data.coordinator.data
+    prices = data["prices_eur_kwh"]
+    cheap = [i for i, p in enumerate(prices) if p <= min(prices) + 1e-9]
+    assert len(cheap) >= 28
+    assert set(cheap) <= set(_charging(data["plan_charge_w"]))
+
+
+async def test_the_dynamic_tariff_is_not_held(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Horária keeps its plan: it never charges with no use ahead that day."""
+    # A Sunday whose last hour is at the lowest price: held, it would refill.
+    freezer.move_to("2026-01-18T09:00:00+00:00")
+    entry = await _setup(
+        hass,
+        {
+            **PARAMETERS,
+            CONF_TARIFF_PRICING: "indexada_horaria",
+            CONF_TARIFF_OPTION: "tri",
+            CONF_TARIFF_CYCLE: "semanal",
+        },
+    )
+    data = entry.runtime_data.coordinator.data
+    charging = _charging(data["plan_charge_w"])
+    assert charging
+    assert max(charging) < max(_charging(data["plan_discharge_w"]))
+
+
 # --- the switch keeps working on every other tariff -----------------------
 
 

@@ -3,8 +3,9 @@ Power-limit controller (ADR-0013).
 
 Keeps grid import at or under an owner-chosen limit. Above it the
 battery covers ONLY the excess, through the firmware's anti-feed with a
-discharge cap; below it the spare power charges the battery. A planned
-discharge is left alone: it already covers the whole house.
+discharge cap. Below it the plan decides: a planned charge uses the
+spare power, a planned hold rests. A planned discharge is left alone: it
+already covers the whole house.
 
 The controller only decides. The executor applies the decision, so one
 component owns every battery transition.
@@ -175,6 +176,10 @@ class PowerLimiter:
             excess_w = self._cap_peaks[0][1] - self.limit_w
             cap_w = math.ceil(excess_w / CAP_STEP_W) * CAP_STEP_W
             return LimitDecision("discharge", min(self._p_max_w, cap_w))
+        if planned != "charge":
+            # Owner 2026-12-24: refill in the plan's cheap period, not
+            # right after a peak at whatever the price is.
+            return LimitDecision("hold")
         charge_w = min(self._p_max_w, spare_w // _POWER_STEP_W * _POWER_STEP_W)
         if charge_w < MIN_CHARGE_W:
             return LimitDecision("hold")

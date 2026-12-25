@@ -97,6 +97,15 @@ night's cheap charge before each morning ponta — and the regime
 default (static chain under dry-run, reserve floor under dynamic)
 applies only when no yesterday record exists.
 
+**What the battery does, by mode:**
+
+| Situation | Battery |
+|---|---|
+| UPS mode on, or a flat tariff (`simples` at a fixed or monthly price) | Stays charged for a power cut, never discharges by plan |
+| UPS mode off | Follows the charge and discharge plan |
+| Fixed or Média tariff, in the low-price period | Stays in CHARGE the whole period, every day, to make up its own standby loss (ADR-0014). On a flat tariff that is all day |
+| Power limit on, house above the limit | Covers the excess, in any mode |
+
 **UPS mode (ADR-0011).** `switch.battery_opt_ups_mode` suspends
 arbitrage and holds the pack as backup: it still charges — on the
 day's cheapest quarters, or the cheapest TAR band when prices are
@@ -120,7 +129,9 @@ each day), which is the best reason yet to configure one.
 keeps grid import at `number.battery_opt_power_limit`. With a 3000 W
 limit and the house at 4300 W, the battery supplies 1300 W, rounded up
 to a 250 W step (1500 W). Below the
-limit it charges from the spare power, whatever the price. It works on
+limit the plan decides: in its charge hours the battery charges from the
+spare power, otherwise it waits, so after a peak it refills in the next
+low-price period. It works on
 top of the current plan, **including UPS mode**, so peaks can use up the
 outage reserve. It needs the grid power sensor and, on every battery,
 the power sensor and the `max_discharge_power` number, which the

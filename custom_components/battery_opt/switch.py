@@ -13,8 +13,8 @@ Owner-facing switches: two actuation gates and two mode selectors.
   arbitraging and becomes a reserve; it still charges on the day's
   cheapest energy but never discharges.
 - switch.battery_opt_power_limit_mode — on: ADR-0013. The battery
-  covers the load above the power limit and charges from the spare
-  power below it, on top of whatever plan is active, UPS included.
+  covers the load above the power limit, on top of whatever plan is
+  active, UPS included. Below it the plan's charge uses the spare power.
 
 The two actuation gates default to ON, the two modes to OFF; all
 restore their last state across restarts. The gates exist only

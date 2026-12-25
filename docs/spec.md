@@ -182,6 +182,15 @@ into the next ponta. Cost: the plan may model a few 1e-4 EUR of
 insurance; the armed tail appears in `schedule` as ~0 W charge
 segments.
 
+**Held charge (ADR-0014, tariffs that are not dynamic: fixa, Média):**
+every plan stays in CHARGE for the whole low-price period, every day, so
+the firmware makes up the standby loss (about 6% a day in HOLD). The
+optimiser runs as `solve_held`: energy left at midnight is worth
+`lowest price / eta_c`, so the solve fills the battery in that period and
+never sells for less than the refill costs. The static schedule uses the
+same period instead of the seasonal windows. Seeds and fills leave
+`ARMING_HEADROOM_KWH` free so a full battery can be held within C-5.
+
 ---
 
 ## 8. Interfaces
@@ -504,8 +513,10 @@ planned CHARGE and HOLD quarters:
   set to the excess, rounded up to 250 W. The cap is written first. It
   rises at once and falls only to the highest need of the last 10
   minutes, because the register may wear;
-- house under the limit → force-charge at `limit - house`, rounded down
-  to 50 W; HOLD when that is under 100 W.
+- house under the limit, planned CHARGE → force-charge at
+  `limit - house`, rounded down to 50 W, to the plan's own target; HOLD
+  when that is under 100 W;
+- house under the limit, planned HOLD → HOLD (ADR-0014).
 
 Planned DISCHARGE quarters run uncapped. The house load is the highest
 of the last 60 s. A missing sensor, a meter silent for 120 s or a battery
@@ -529,7 +540,8 @@ when the model believes the pack is already full. The remainder of
 that window is ARMED at the ADR-0007 state selector, funded by
 `ARMING_HEADROOM_KWH` held back from the C-5 ceiling, so the charge
 loop and the firmware percent target can top up a real SoC that sits
-below the modelled one.
+below the modelled one. Under a tariff that is not dynamic the window is
+at least the whole low-price period (ADR-0014).
 
 **Precedence:** UPS mode wins over `dry_run` (both of whose options
 discharge) and over the greedy/static fallback chain. A published UPS

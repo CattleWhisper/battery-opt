@@ -1,6 +1,6 @@
 # ADR-0013: Power-limit mode — cover only the load above a limit, recharge below it
 
-**Status:** Accepted (owner, 2026-12-24); bench test pending · **Date:** 2026-12
+**Status:** Accepted (owner, 2026-12-24); amended by ADR-0014 (below the limit); bench test pending · **Date:** 2026-12
 **Amends:** ADR-0011 (UPS "never discharges" gains one exception)
 **Relates to:** ADR-0006 (anti-feed), ADR-0007 (measured import)
 
@@ -24,7 +24,8 @@ W, default 4400) layer on top of whatever plan is active:
 | House load | Planned state | Battery |
 |---|---|---|
 | above the limit | CHARGE / HOLD | anti-feed, capped at the excess (250 W step, rounded up, device max 2500 W) |
-| below the limit | CHARGE / HOLD | charges at `limit - house` (rounded down); HOLD under 100 W |
+| below the limit | CHARGE | charges at `limit - house` (rounded down); HOLD under 100 W |
+| below the limit | HOLD | holds (ADR-0014; at first it charged here too) |
 | any | DISCHARGE | planned full anti-feed, uncapped |
 
 - **Mechanism: anti-feed plus `max_discharge_power` (44003).** The
@@ -69,9 +70,10 @@ W, default 4400) layer on top of whatever plan is active:
 
 ## Consequences
 
-- Charging ignores price while the mode is on, including in cheias and
-  ponta. On a flat tariff this is free; on a periodic one it costs
-  money. This is the owner's explicit request.
+- Charging follows the plan (amended 2026-12-24, ADR-0014). At first any
+  spare power charged the battery, whatever the price. The owner chose to
+  refill in the plan's low-price period, so a second peak may find the
+  battery partly empty.
 - Plans and SoC forecasts do not model the mode and will diverge.
 - An excess above 2500 W, or an empty battery, cannot be covered. The
   sensor reports it as `shortfall_w`.

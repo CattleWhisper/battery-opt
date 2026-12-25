@@ -1,6 +1,6 @@
 # ADR-0011: UPS mode — charge on the cheapest energy, never discharge
 
-**Status:** Accepted (owner, 2026-09-13); amended by ADR-0012 and ADR-0013 (the power limit may discharge) · **Date:** 2026-09
+**Status:** Accepted (owner, 2026-09-13); amended by ADR-0012, ADR-0013 (the power limit may discharge) and ADR-0014 (charge window) · **Date:** 2026-09
 **Relates to:** ADR-0006 (the three states it uses), ADR-0007 (armed
 charge windows), ADR-0010 (the seed that keeps it honest)
 
@@ -164,3 +164,11 @@ every periodic tariff, and its state survives a tariff change. The
 coordinator exposes `ups_active = ups_mode or tariff.is_flat`, which is
 what the executor reads, and the plan sensor reports `ups_reason`
 (`switch` or `tariff`).
+
+## Amendment (ADR-0014, 2026-12-24)
+
+Under a tariff that is not dynamic (fixa, Média) the charge window is at
+least the whole low-price period: vazio, or all day on a flat tariff. The
+window described above, just long enough to refill an empty pack, left the
+battery in HOLD for 22 h a day, where it loses about 6%. It still applies
+under Indexada Horária.

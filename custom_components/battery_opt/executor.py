@@ -70,7 +70,13 @@ from typing import TYPE_CHECKING, Literal
 from .charge_loop import CHARGE_FALLBACK_W
 from .const import BASE_LOAD_W
 from .core.calendar import quarter_index, quarters_in_day
-from .core.plan import BatteryParams, Plan, soc_trajectory, validate_plan
+from .core.plan import (
+    BatteryParams,
+    Plan,
+    armable_soc_kwh,
+    soc_trajectory,
+    validate_plan,
+)
 from .core.static_schedule import chained_start_soc, static_plan
 from .core.tariff import DEFAULT_TARIFF
 from .core.ups import ups_plan, ups_start_soc_kwh
@@ -397,6 +403,8 @@ class BatteryOptExecutor:
                     today, load_w, solar_w, base, tariff=self._tariff
                 )
             )
+        if not self._tariff.is_dynamic:
+            start = armable_soc_kwh(start, base)  # ADR-0014: held quarters
         params = dataclasses.replace(base, soc_start_kwh=start)
         self.plan = self._plan_factory(today, load_w, solar_w, params)
         self.plan_day = today
@@ -436,10 +444,18 @@ class BatteryOptExecutor:
     def _charge_window_target_pct(
         self, plan: Plan, params: BatteryParams, index: int
     ) -> float:
-        """Planned end-of-window SoC as a firmware backstop target."""
+        """
+        Planned end-of-window SoC as a firmware backstop target.
+
+        A window that reaches midnight goes on into tomorrow's plan, and
+        the target is written only on entry: aim for a full battery, or
+        the rest of the window would stop at today's part.
+        """
         end = index
         while end < len(plan) and plan.charge_w[end] > 0:
             end += 1
+        if end == len(plan):
+            return 100.0
         soc_end_kwh = soc_trajectory(plan, params)[end]
         pct = math.ceil(soc_end_kwh / params.cap_usable_kwh * 100.0)
         return min(100.0, pct + BACKSTOP_MARGIN_PCT)
@@ -486,10 +502,17 @@ class BatteryOptExecutor:
         """Anti-feed cap writes sent since startup."""
         return self._driver.discharge_limit_writes
 
-    async def _apply_limit(self, decision: LimitDecision) -> None:
+    async def _apply_limit(
+        self,
+        decision: LimitDecision,
+        plan: Plan,
+        params: BatteryParams,
+        index: int,
+    ) -> None:
         """
         Apply a power-limit decision (ADR-0013).
 
+        It charges only where the plan does, to the plan's own target.
         The cap lands before anti-feed engages, so the battery never
         serves the whole house in between.
         """
@@ -519,7 +542,9 @@ class BatteryOptExecutor:
                 # it writes the SoC target only on entry.
                 await self._pause_charge()
                 await self._driver.set_state(
-                    "charge", charge_power_w=watts, target_soc_pct=100.0
+                    "charge",
+                    charge_power_w=watts,
+                    target_soc_pct=self._charge_window_target_pct(plan, params, index),
                 )
         else:
             if state == "discharge":
@@ -541,10 +566,10 @@ class BatteryOptExecutor:
 
     async def _pause_charge(self) -> None:
         """
-        Drop to HOLD so the next CHARGE entry rewrites its SoC target.
+        Drop to HOLD so the next CHARGE entry is written in full.
 
-        The plan stops at its own target and the limiter at 100%; the
-        driver writes the target only when it enters CHARGE.
+        The driver skips a repeated CHARGE, so the setpoint and the SoC
+        target of a new owner reach the battery only through an entry.
         """
         await self._driver.set_state("hold")
         self._commanded_state = "hold"
@@ -633,7 +658,7 @@ class BatteryOptExecutor:
             return
         try:
             if decision is not None:
-                await self._apply_limit(decision)
+                await self._apply_limit(decision, plan, plan_params, index)
                 desired = decision.state
             else:
                 await self._apply_plan(desired, plan, plan_params, index)

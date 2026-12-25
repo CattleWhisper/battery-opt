@@ -19,6 +19,11 @@ simples), a day with no discharge interval is a no-op day, and
 bi-horária always charges overnight. Without a tariff — or with the
 default tri-horária weekly one — the schedule is exactly the above.
 
+A tariff that is not dynamic (fixa, Média) has its own schedule
+(ADR-0014): CHARGE through the whole low-price period, every day and in
+every season, and discharge in the tariff's discharge periods. Midday
+is cheias there, and no day is a no-op.
+
 Single-day semantics: the plan starts at params.start_soc_kwh. The
 summer schedule charges at midday AFTER the morning ponta, so its
 steady state relies on multi-day chaining (end SoC feeding the next
@@ -38,7 +43,15 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from .calendar import CALENDARS, Calendars, Period, interval_starts, period
-from .plan import ARMED_CHARGE_KWH, BatteryParams, Plan, soc_trajectory
+from .cheap_period import cheap_period, hold_charge
+from .plan import (
+    ARMED_CHARGE_KWH,
+    ARMING_HEADROOM_KWH,
+    BatteryParams,
+    Plan,
+    armable_soc_kwh,
+    soc_trajectory,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -69,6 +82,8 @@ def static_plan(  # noqa: PLR0913 - `tariff` is keyword-only
     periods; without it the plan is the tri-horária one on `calendars`
     (the pre-ADR-0012 schedule, unchanged).
     """
+    if tariff is not None and not tariff.is_dynamic:
+        return _held_plan(day, load_w, solar_w, params, tariff)
     n = len(load_w)
     dt = params.interval_hours
     eta = params.eta_one_way
@@ -119,6 +134,45 @@ def static_plan(  # noqa: PLR0913 - `tariff` is keyword-only
 
     _arm_window_tail(charge, window, load_w, params)
     return Plan(charge_w=tuple(charge), discharge_w=tuple(discharge))
+
+
+def _held_plan(
+    day: date,
+    load_w: Sequence[float],
+    solar_w: Sequence[float],
+    params: BatteryParams,
+    tariff: Tariff,
+) -> Plan:
+    """
+    Fill and hold through the low-price period, discharge in the dear ones.
+
+    The start SoC must leave the arming headroom (`armable_soc_kwh`).
+    """
+    n = len(load_w)
+    dt = params.interval_hours
+    eta = params.eta_one_way
+    charge = [0.0] * n
+    discharge = [0.0] * n
+    cheap = cheap_period(day, n, params, tariff)
+    full_kwh = params.cap_usable_kwh - ARMING_HEADROOM_KWH
+    soc = params.start_soc_kwh
+    for i, when in enumerate(interval_starts(day, n, dt)):
+        if cheap[i]:
+            charge[i] = min(
+                params.p_charge_max_w,
+                max(0.0, params.p_usable_w - load_w[i]),
+                max(0.0, full_kwh - soc) / eta / dt * 1000,
+            )
+            soc += charge[i] * dt / 1000 * eta
+        elif period(when, tariff.calendars) in tariff.discharge_periods:
+            discharge[i] = min(
+                params.p_discharge_max_w,
+                max(0.0, load_w[i] - solar_w[i]),
+                max(0.0, soc - params.cap_min_kwh) * eta / dt * 1000,
+            )
+            soc -= discharge[i] * dt / 1000 / eta
+    plan = Plan(charge_w=tuple(charge), discharge_w=tuple(discharge))
+    return hold_charge(plan, cheap, load_w, params)
 
 
 def _discharge_periods(tariff: Tariff | None) -> frozenset[Period]:
@@ -239,9 +293,17 @@ def chained_start_soc(  # noqa: PLR0913 - `tariff` is keyword-only
     exact; with a per-day forecast it is the model's best stand-in
     for a day already past.
 
-    A tariff with no discharge period at all (simples) has no active
-    day to chain from: the seed is the floor.
+    A dynamic tariff with no discharge period at all (simples) has no
+    active day to chain from: the seed is the floor. Under a tariff that
+    is not dynamic every day charges (ADR-0014), so the seed is always
+    the previous day's end.
     """
+    floor_seeded = dataclasses.replace(params, soc_start_kwh=None)
+    if tariff is not None and not tariff.is_dynamic:
+        yesterday = day - timedelta(days=1)
+        plan = static_plan(yesterday, load_w, solar_w, floor_seeded, tariff=tariff)
+        end = soc_trajectory(plan, floor_seeded, include_self_discharge=True)[-1]
+        return armable_soc_kwh(end, params)
     if tariff is not None and not tariff.discharge_periods:
         return params.cap_min_kwh
     previous = day - timedelta(days=1)
@@ -249,7 +311,6 @@ def chained_start_soc(  # noqa: PLR0913 - `tariff` is keyword-only
         if is_active_day(previous, params, calendars, tariff=tariff):
             break
         previous -= timedelta(days=1)
-    floor_seeded = dataclasses.replace(params, soc_start_kwh=None)
     plan = static_plan(
         previous, load_w, solar_w, floor_seeded, calendars, tariff=tariff
     )

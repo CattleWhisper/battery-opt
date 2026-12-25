@@ -75,10 +75,11 @@ from .const import (
 )
 from .core.calendar import quarter_index, quarters_in_day
 from .core.forecast import apply_intraday_correction, forecast_load, merge_day_samples
-from .core.optimiser import solve
+from .core.optimiser import solve, solve_held
 from .core.plan import (
     BatteryParams,
     Plan,
+    armable_soc_kwh,
     saving_vs_no_cycling,
     soc_trajectory,
     validate_plan,
@@ -248,9 +249,28 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Applied to recorded seeds too: older ones were rounded, some to
         just below the floor, and the floor itself can be changed
         during the day. A seed below it invalidates the whole plan.
+
+        A tariff that is not dynamic arms whole days (ADR-0014), so a
+        full battery is seeded just under its capacity.
         """
         params = self.battery_params
+        if not self.tariff.is_dynamic:
+            return armable_soc_kwh(soc_kwh, params)
         return min(max(soc_kwh, params.cap_min_kwh), params.cap_usable_kwh)
+
+    def _solve_day(
+        self,
+        prices: list[float],
+        load: list[float],
+        solar: list[float],
+        params: BatteryParams,
+    ) -> Plan:
+        """Solve one day at the planning wear, held charged where ADR-0014 asks."""
+        solve_params = dataclasses.replace(
+            params, wear_cost_eur_kwh=self.plan_wear_eur_kwh
+        )
+        planner = solve if self.tariff.is_dynamic else solve_held
+        return planner(prices, load, solar, solve_params).plan
 
     def _record_greedy_day(self, day: date, start: float, end: float) -> None:
         record = {
@@ -533,11 +553,8 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else self._day_start_soc(tomorrow, load, solar, params)
             ),
         )
-        solve_params = dataclasses.replace(
-            greedy_params, wear_cost_eur_kwh=self.plan_wear_eur_kwh
-        )
-        result = solve(prices, load, solar, solve_params)
-        if validate_plan(result.plan, load, solar, greedy_params):
+        plan = self._solve_day(prices, load, solar, greedy_params)
+        if validate_plan(plan, load, solar, greedy_params):
             # Fail closed like today's plan (decision 6's spirit): a
             # speculative preview that fails validation just doesn't
             # publish a plan, but the prices are still worth showing.
@@ -557,14 +574,14 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return {
             "tomorrow_prices_eur_kwh": [round(p, 5) for p in prices],
             "tomorrow_prices_padded": series.padded,
-            "tomorrow_charge_w": list(result.plan.charge_w),
-            "tomorrow_discharge_w": list(result.plan.discharge_w),
+            "tomorrow_charge_w": list(plan.charge_w),
+            "tomorrow_discharge_w": list(plan.discharge_w),
             "tomorrow_static_charge_w": list(static.charge_w),
             "tomorrow_static_discharge_w": list(static.discharge_w),
             "tomorrow_plan_soc_kwh": [
                 round(v, 3)
                 for v in soc_trajectory(
-                    result.plan, greedy_params, include_self_discharge=True
+                    plan, greedy_params, include_self_discharge=True
                 )
             ],
             "tomorrow_static_soc_kwh": [
@@ -781,11 +798,8 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else self._day_start_soc(today, load, solar, params)
             ),
         )
-        solve_params = dataclasses.replace(
-            greedy_params, wear_cost_eur_kwh=self.plan_wear_eur_kwh
-        )
-        result = solve(prices, load, solar, solve_params)
-        if validate_plan(result.plan, load, solar, greedy_params):
+        plan = self._solve_day(prices, load, solar, greedy_params)
+        if validate_plan(plan, load, solar, greedy_params):
             # Cannot happen by construction; fail closed (decision 6:
             # any untrustworthy dynamic plan falls back to static).
             self.executor_plan = None
@@ -796,25 +810,23 @@ class BatteryOptCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # own flat load vector.
         self.executor_plan = DynamicDayPlan(
             day=today,
-            plan=result.plan,
+            plan=plan,
             params=greedy_params,
             load_w=tuple(load),
             solar_w=tuple(solar),
         )
         # Published (and chained) trajectories carry the measured
         # standby drain; the validation above stayed flow-only.
-        greedy_soc = soc_trajectory(
-            result.plan, greedy_params, include_self_discharge=True
-        )
+        greedy_soc = soc_trajectory(plan, greedy_params, include_self_discharge=True)
         self._record_greedy_day(today, greedy_params.start_soc_kwh, greedy_soc[-1])
         static = static_plan(today, load, solar, static_params, tariff=self.tariff)
-        greedy_saving = saving_vs_no_cycling(result.plan, prices, greedy_params)
+        greedy_saving = saving_vs_no_cycling(plan, prices, greedy_params)
         static_saving = saving_vs_no_cycling(static, prices, static_params)
         return {
             "prices_ok": True,
             "plan_date": today,
-            "plan_charge_w": list(result.plan.charge_w),
-            "plan_discharge_w": list(result.plan.discharge_w),
+            "plan_charge_w": list(plan.charge_w),
+            "plan_discharge_w": list(plan.discharge_w),
             "plan_soc_kwh": [round(v, 3) for v in greedy_soc],
             # The static baseline the vs_static delta is measured
             # against — published so dashboards can graph both plans

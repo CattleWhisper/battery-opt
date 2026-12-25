@@ -514,3 +514,18 @@ were decided on; these are the current numbers.
   stays €32–44/yr ahead of the greedy. Simplified simulation, not the device.
 - **Second unit:** now worth +€79/yr (was +€111), about 18 years of payback.
   The decision not to buy stands.
+
+---
+
+## Standby loss: HOLD against CHARGE (2026-12-24)
+
+Read from the Home Assistant history of the battery, 18-24 December.
+
+| State | Period | Charge |
+|---|---|---|
+| HOLD | 18-23 Dec, 22 h a day | falls 0.1% every ~21 min, about 6% a day |
+| CHARGE | 24 Dec, 02:31-06:24 without interruption | between 99% and 100% |
+
+In CHARGE the firmware resumed by itself at 03:51 and 05:06, each time from
+99% to 100% in about 3 minutes. This is the basis of ADR-0014. The backtest
+figures do not change: they use Indexada Horária, whose plans are the same.

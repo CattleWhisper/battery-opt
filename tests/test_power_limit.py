@@ -41,12 +41,21 @@ def test_the_owners_example_covers_only_the_excess() -> None:
     assert rig.limiter.decide("hold") == LimitDecision("discharge", 1500.0)
 
 
-def test_below_the_limit_the_spare_power_charges() -> None:
-    """The owner's addition: house at 1.2 kW leaves 1.8 kW to charge."""
+def test_below_the_limit_a_planned_charge_uses_the_spare_power() -> None:
+    """House at 1.2 kW under a 3 kW limit leaves 1.8 kW to charge."""
     rig = _Rig()
     rig.see(1200.0)
-    assert rig.limiter.decide("hold") == LimitDecision("charge", 1800.0)
     assert rig.limiter.decide("charge") == LimitDecision("charge", 1800.0)
+
+
+def test_below_the_limit_a_planned_hold_waits_for_the_cheap_period() -> None:
+    """Owner 2026-12-24: after a peak, recharge when the plan does."""
+    rig = _Rig()
+    rig.see(4300.0)
+    assert rig.limiter.decide("hold") == LimitDecision("discharge", 1500.0)
+    rig.now += 61
+    rig.see(1200.0)
+    assert rig.limiter.decide("hold") == LimitDecision("hold")
 
 
 def test_rounding_always_favours_the_limit() -> None:
@@ -57,7 +66,7 @@ def test_rounding_always_favours_the_limit() -> None:
         assert rig.limiter.decide("hold") == LimitDecision("discharge", cap_w)
     rig = _Rig()
     rig.see(1210.0)
-    assert rig.limiter.decide("hold") == LimitDecision("charge", 1750.0)
+    assert rig.limiter.decide("charge") == LimitDecision("charge", 1750.0)
 
 
 def test_a_sliver_of_spare_power_holds() -> None:
@@ -65,7 +74,7 @@ def test_a_sliver_of_spare_power_holds() -> None:
     for house_w in (2950.0, 3000.0):
         rig = _Rig()
         rig.see(house_w)
-        assert rig.limiter.decide("hold") == LimitDecision("hold")
+        assert rig.limiter.decide("charge") == LimitDecision("hold")
 
 
 def test_both_directions_clamp_to_the_device() -> None:
@@ -75,7 +84,7 @@ def test_both_directions_clamp_to_the_device() -> None:
     assert rig.limiter.decide("hold") == LimitDecision("discharge", 2500.0)
     rig = _Rig()
     rig.see(100.0)
-    assert rig.limiter.decide("hold") == LimitDecision("charge", 2500.0)
+    assert rig.limiter.decide("charge") == LimitDecision("charge", 2500.0)
 
 
 def test_a_planned_discharge_is_left_uncapped() -> None:
@@ -98,7 +107,7 @@ def test_support_rises_at_once_and_falls_after_a_minute() -> None:
     assert rig.limiter.decide("hold") == LimitDecision("discharge", 2000.0)
     rig.now += 31
     rig.see(1000.0)
-    assert rig.limiter.decide("hold") == LimitDecision("charge", 2000.0)
+    assert rig.limiter.decide("charge") == LimitDecision("charge", 2000.0)
 
 
 def test_running_support_is_added_back_to_the_meter() -> None:
@@ -117,7 +126,7 @@ def test_own_charging_is_not_mistaken_for_house_load() -> None:
     rig.limiter.mark_command(2000.0)
     rig.now += 8
     rig.see(3000.0, 0.0, age=10.0)  # last polled before the command
-    assert rig.limiter.decide("hold") == LimitDecision("charge", 2000.0)
+    assert rig.limiter.decide("charge") == LimitDecision("charge", 2000.0)
 
 
 def test_a_spike_while_charging_turns_into_support() -> None:
@@ -259,7 +268,7 @@ def test_a_held_cap_does_not_delay_charging() -> None:
     rig.see(5000.0)
     rig.now += 61.0
     rig.see(1000.0)
-    assert rig.limiter.decide("hold") == LimitDecision("charge", 2000.0)
+    assert rig.limiter.decide("charge") == LimitDecision("charge", 2000.0)
 
 
 def test_a_cycling_load_reuses_the_same_cap() -> None:

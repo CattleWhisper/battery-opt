@@ -49,23 +49,21 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from .calendar import CALENDARS, Calendars, interval_starts, period
-from .plan import ARMED_CHARGE_KWH, BatteryParams, Plan
-from .prices import tar_energia_for
+from .calendar import CALENDARS, Calendars
+from .cheap_period import cheap_period, tar_rank
+from .plan import (
+    ARMED_CHARGE_KWH,
+    ARMING_HEADROOM_KWH,
+    BatteryParams,
+    Plan,
+    armable_soc_kwh,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import date
 
     from .tariff import Tariff
-
-
-# Modelling headroom held back from usable capacity so every interval
-# of a charge window can be armed without the SoC trajectory crossing
-# C-5. 1e-3 kWh covers 100 armed intervals — a DST-long day, the most
-# a 15-minute plan can hold — and is 1 Wh, three orders of magnitude
-# below anything the pack can resolve.
-ARMING_HEADROOM_KWH = 1e-3
 
 
 def ups_start_soc_kwh(
@@ -83,50 +81,11 @@ def ups_start_soc_kwh(
     from the floor regardless of the seed: the seed moves the
     published trajectory and the forecast cost, not the battery.
 
-    Clamped into `[cap_min, cap_usable - ARMING_HEADROOM_KWH]`. The
-    upper clamp is what keeps a genuinely full pack armable; the floor
-    wins outright if a battery is ever configured with less usable
-    range than the headroom, and `ups_plan` then simply plans no
-    charging at all.
+    Clamped by `armable_soc_kwh`, which keeps a genuinely full pack
+    armable.
     """
     raw = params.cap_min_kwh if measured_kwh is None else measured_kwh
-    ceiling = params.cap_usable_kwh - ARMING_HEADROOM_KWH
-    return max(params.cap_min_kwh, min(raw, ceiling))
-
-
-def tar_rank(
-    day: date,
-    n: int,
-    params: BatteryParams,
-    calendars: Calendars = CALENDARS,
-    *,
-    tariff: Tariff | None = None,
-) -> list[float]:
-    """
-    Per-interval TAR energia (EUR/kWh) — a RANKING proxy, not a price.
-
-    Deliberately not the delivered price: it omits the OMIE
-    commodity, K1/K2 and the losses, so it must never reach a cost
-    calculation. Its only use is ordering intervals cheapest-first
-    when no real price vector exists, and for that it is exact — the
-    TAR spread (0.0158 vazio to 0.2452 ponta) dominates the intraday
-    commodity spread, which is why this project arbitrages TAR in the
-    first place.
-
-    With a `tariff` (ADR-0012) the ranking uses its calendar and its
-    `rates`: the TAR of its option when indexed, the contract prices
-    when fixa — on a flat tariff every interval ties, and the tie-break
-    toward the earlier interval charges as soon as the day starts.
-    """
-    if tariff is not None:
-        calendars = tariff.calendars
-        tar = tariff.rates(day)
-    else:
-        tar = tar_energia_for(day)
-    return [
-        tar[period(when, calendars)]
-        for when in interval_starts(day, n, params.interval_hours)
-    ]
+    return armable_soc_kwh(raw, params)
 
 
 def ups_plan(  # noqa: PLR0913 - `tariff` is keyword-only
@@ -151,6 +110,9 @@ def ups_plan(  # noqa: PLR0913 - `tariff` is keyword-only
     a whole vazio stretch shares one value — break toward the earlier
     interval, so the reserve is restored as early as the cheap band
     allows rather than at the far end of it.
+
+    Under a tariff that is not dynamic the window is at least the whole
+    low-price period (ADR-0014), which on a flat one is the whole day.
     """
     n = len(load_w)
     dt = params.interval_hours
@@ -172,12 +134,14 @@ def ups_plan(  # noqa: PLR0913 - `tariff` is keyword-only
 
     # The window: the cheapest intervals that could refill a pack
     # sitting on the reserve floor. Sized from the floor, NOT from
-    # this day's seed — see the module docstring.
+    # this day's seed — see the module docstring. The low-price period
+    # comes first in `order` and is held to its end (ADR-0014).
+    cheap = cheap_period(day, n, params, tariff, prices)
     refill_kwh = (params.cap_usable_kwh - params.cap_min_kwh) / eta
     window: list[int] = []
     booked = 0.0
     for i in order:
-        if booked >= refill_kwh:
+        if booked >= refill_kwh and not cheap[i]:
             break
         if capacity_kwh[i] <= ARMED_CHARGE_KWH:
             continue  # no room to charge here, and none to arm either
