@@ -18,6 +18,9 @@ The cap's register may be flash-backed and wear out, so the cap moves
 in coarse steps and falls only after `CAP_RELEASE_S` of lower load. A
 cap above the excess costs some battery energy, never the limit.
 
+Without readings nothing says what the house uses, so nothing charges:
+the battery is left as it is for `BLIND_GRACE_S`, then rests.
+
 HA-free like the executor and the driver: readings are pushed in and
 the clock is injected.
 """
@@ -27,7 +30,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from .const import DEFAULT_POWER_LIMIT_W
 from .house_load import HouseLoad
@@ -45,7 +48,12 @@ _COMMAND_TOLERANCE_W = 100.0
 MIN_CHARGE_W = 100.0
 _POWER_STEP_W = 50.0  # marstek_modbus number entities step in 50 W
 CAP_STEP_W = 250.0
-CAP_RELEASE_S = 600.0
+# Until the cap falls, the battery gives more than the excess. Ten
+# minutes wasted 1.8 kWh in 3.5 h of close peaks (owner 2026-12-25).
+CAP_RELEASE_S = 120.0
+# How long the battery is left as it is without readings. The meter came
+# back 25 s after the battery on the owner's restart of 2026-12-25.
+BLIND_GRACE_S = 120.0
 
 
 @dataclass(frozen=True)
@@ -60,9 +68,13 @@ class PowerSample:
 
 @dataclass(frozen=True)
 class LimitDecision:
-    """What the battery should do; `power_w` is the charge or the cap."""
+    """
+    What the battery should do; `power_w` is the charge or the cap.
 
-    state: BatteryState
+    "keep" sends nothing: there are no readings to decide on.
+    """
+
+    state: BatteryState | Literal["keep"]
     power_w: float = 0.0
 
 
@@ -89,6 +101,7 @@ class PowerLimiter:
         # Falling peaks of the last CAP_RELEASE_S, the highest first.
         self._cap_peaks: deque[tuple[float, float]] = deque()
         self._last_command: tuple[float, float] | None = None
+        self._blind_since: float | None = None
 
     @property
     def p_max_w(self) -> float:
@@ -106,7 +119,7 @@ class PowerLimiter:
         self._load.mark_command(*self._last_command)
 
     def observe(self, sample: PowerSample) -> None:
-        """Take in a reading; missing or implausible sensors step aside."""
+        """Take in a reading; note when sensors are missing or implausible."""
         now = self._clock()
         if (
             sample.grid_import_w is None
@@ -114,9 +127,10 @@ class PowerLimiter:
             or now - sample.grid_read_at > SENSOR_TIMEOUT_S
             or self._battery_ignores_command(sample, now)
         ):
-            self._lose_sensors()
+            self._lose_sensors(now)
             return
         self.fallback = False
+        self._blind_since = None
         load_w = self._load.observe(
             now,
             sample.grid_import_w,
@@ -152,8 +166,10 @@ class PowerLimiter:
         high = max(0.0, watts) + _COMMAND_TOLERANCE_W
         return not low <= sample.battery_charge_w <= high
 
-    def _lose_sensors(self) -> None:
+    def _lose_sensors(self, now: float) -> None:
         self._load.clear()
+        if self._blind_since is None:
+            self._blind_since = now
         self.support_w = 0.0
         self.shortfall_w = 0.0
         if not self.enabled:
@@ -161,15 +177,18 @@ class PowerLimiter:
         elif not self.fallback:
             self._notify(
                 "battery_opt: power limit suspended, the grid or battery "
-                "power sensor stopped reporting; running the normal plan"
+                "power sensor is not reporting; the battery will not charge "
+                "until it does"
             )
             self.fallback = True
 
     def decide(self, planned: BatteryState) -> LimitDecision | None:
         """Return the battery's orders, or None to run the plan as is."""
-        house_w = self.house_load_w
-        if not self.enabled or house_w is None:
+        if not self.enabled:
             return None
+        house_w = self.house_load_w
+        if house_w is None:
+            return self._decide_blind(planned)
         if planned == "discharge":
             return LimitDecision("discharge", self._p_max_w)
         spare_w = self.limit_w - house_w
@@ -177,11 +196,24 @@ class PowerLimiter:
             excess_w = self._cap_peaks[0][1] - self.limit_w
             cap_w = math.ceil(excess_w / CAP_STEP_W) * CAP_STEP_W
             return LimitDecision("discharge", min(self._p_max_w, cap_w))
-        if planned != "charge":
-            # Owner 2026-12-24: refill in the plan's cheap period, not
-            # right after a peak at whatever the price is.
-            return LimitDecision("hold")
         charge_w = min(self._p_max_w, spare_w // _POWER_STEP_W * _POWER_STEP_W)
-        if charge_w < MIN_CHARGE_W:
+        # Owner 2026-12-24: refill in the plan's cheap period, not right
+        # after a peak at whatever the price is.
+        if planned != "charge" or charge_w < MIN_CHARGE_W:
             return LimitDecision("hold")
         return LimitDecision("charge", charge_w)
+
+    def _decide_blind(self, planned: BatteryState) -> LimitDecision | None:
+        """
+        Decide without knowing the house load.
+
+        A planned charge could breach the limit, and a rest could end
+        support the house still needs. A planned discharge covers the
+        whole house, so it runs.
+        """
+        if planned == "discharge":
+            return None
+        since = self._blind_since
+        if since is None or self._clock() - since <= BLIND_GRACE_S:
+            return LimitDecision("keep")
+        return LimitDecision("hold")

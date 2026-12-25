@@ -136,9 +136,12 @@ top of the current plan, **including UPS mode**, so peaks can use up the
 outage reserve. It needs the grid power sensor and, on every battery,
 the power sensor and the `max_discharge_power` number, which the
 integration then manages. That register may wear with writes, so the
-cap changes rarely; `sensor.battery_opt_discharge_cap_writes_today`
+cap rises at once but falls only after two minutes of lower load, and
+until then the battery gives more than the excess; `sensor.battery_opt_discharge_cap_writes_today`
 counts the changes. The battery gives at most 2500 W, and short
-spikes pass before it reacts. Run the bench list in
+spikes pass before it reacts. While a power sensor is not reporting, a
+restart included, the battery does not charge: running support goes on
+for up to two minutes, then it rests until the readings return. Run the bench list in
 `docs/validation-checklist.md` before relying on it.
 
 **Optional entities**, each degrading gracefully when unset:

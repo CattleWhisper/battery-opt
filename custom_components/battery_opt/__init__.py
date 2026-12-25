@@ -221,11 +221,12 @@ def _wire_actuation(  # noqa: PLR0913 - one wiring point, many collaborators
     charge_loop = ChargePowerLoop(
         driver,
         get_inputs=_power_inputs,
-        # ADR-0013: while the power limiter charges, it owns the setpoint.
+        # ADR-0013: while the power limiter is on, it owns the setpoint.
         is_charging=lambda: (
             executor.actuation_enabled
             and executor.last_action == "charge"
             and not executor.limit_charging
+            and not (executor.power_limiter and executor.power_limiter.enabled)
         ),
         p_max_w=DEVICE_MAX_CHARGE_W * len(units),
         clock=time.monotonic,
@@ -267,6 +268,7 @@ def _wire_power_limiter(
     """Feed the ADR-0013 limiter and let it drive the executor."""
     from datetime import timedelta  # noqa: PLC0415
 
+    from homeassistant.core import CoreState  # noqa: PLC0415
     from homeassistant.helpers.event import (  # noqa: PLC0415
         async_track_state_change_event,
         async_track_time_interval,
@@ -292,9 +294,14 @@ def _wire_power_limiter(
     async def _on_power(_event: Any) -> None:
         now = time.monotonic()
         powers = [_read_power_w(hass, entity_id) for entity_id in battery_ids]
+        grid_w = _read_power_w(hass, grid_power_id)
+        if hass.state is not CoreState.running and (grid_w is None or None in powers):
+            # Not lost, still loading: that may take minutes, and the
+            # limiter's grace period must not run out meanwhile.
+            return
         limiter.observe(
             PowerSample(
-                grid_import_w=_read_power_w(hass, grid_power_id),
+                grid_import_w=grid_w,
                 # HA convention is discharge-positive; the limiter's is not.
                 battery_charge_w=None if None in powers else -sum(powers),
                 grid_read_at=now - _read_age_s(hass, grid_power_id),

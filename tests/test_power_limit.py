@@ -148,13 +148,13 @@ def test_a_lagging_sensor_does_not_drop_support() -> None:
     assert rig.limiter.decide("hold") == LimitDecision("discharge", 1500.0)
 
 
-def test_sensor_loss_steps_aside_notifies_once_and_recovers() -> None:
-    """Without readings the normal plan runs; the owner hears once."""
+def test_sensor_loss_changes_nothing_notifies_once_and_recovers() -> None:
+    """Without readings the battery is left as it is; the owner hears once."""
     rig = _Rig()
     rig.see(4300.0)
     rig.see(None)
     rig.see(4300.0, None)
-    assert rig.limiter.decide("hold") is None
+    assert rig.limiter.decide("hold") == LimitDecision("keep")
     assert rig.limiter.fallback is True
     assert len(rig.notices) == 1
     rig.see(4300.0)
@@ -166,17 +166,58 @@ def test_a_frozen_meter_counts_as_lost() -> None:
     """House load always moves: a meter silent for two minutes is dead."""
     rig = _Rig()
     rig.limiter.observe(PowerSample(4300.0, 0.0, rig.now - 121.0, rig.now))
-    assert rig.limiter.decide("hold") is None
+    assert rig.limiter.decide("hold") == LimitDecision("keep")
     assert len(rig.notices) == 1
 
 
-def test_disabled_or_unfed_it_decides_nothing() -> None:
-    """Off, or before the first reading, the plan runs untouched."""
+def test_disabled_it_decides_nothing() -> None:
+    """Off, the plan runs untouched, with readings or without."""
     rig = _Rig()
-    assert rig.limiter.decide("hold") is None
-    rig.see(4300.0)
     rig.limiter.enabled = False
+    assert rig.limiter.decide("charge") is None
+    rig.see(4300.0)
     assert rig.limiter.decide("hold") is None
+
+
+def test_without_readings_it_never_charges() -> None:
+    """
+    The owner's restart, 2026-12-25: 2 kW of support became a charge.
+
+    The plan charges all day on a flat tariff, and the meter came back
+    25 s after the battery. Import reached 7950 W with a 4400 W limit.
+    """
+    rig = _Rig()
+    assert rig.limiter.decide("charge") == LimitDecision("keep")  # unfed
+    rig.see(None, -2000.0)
+    rig.now += 120.0
+    rig.see(None, -2000.0)
+    assert rig.limiter.decide("charge") == LimitDecision("keep")
+    rig.now += 1.0
+    rig.see(None, -2000.0)
+    assert rig.limiter.decide("charge") == LimitDecision("hold")
+    assert rig.limiter.decide("hold") == LimitDecision("hold")
+
+
+def test_a_reading_restarts_the_two_minutes() -> None:
+    """Two short losses are not one long one."""
+    rig = _Rig()
+    rig.see(None)
+    rig.now += 100.0
+    rig.see(4300.0)
+    rig.now += 4.0
+    rig.see(None)
+    rig.now += 100.0
+    rig.see(None)
+    assert rig.limiter.decide("charge") == LimitDecision("keep")
+
+
+def test_without_readings_a_planned_discharge_still_runs() -> None:
+    """It covers the whole house, so it can only lower the import."""
+    rig = _Rig()
+    rig.see(None)
+    rig.now += 600.0
+    rig.see(None)
+    assert rig.limiter.decide("discharge") is None
 
 
 def test_shortfall_reports_what_the_battery_cannot_cover() -> None:
@@ -239,22 +280,27 @@ def test_a_battery_reading_that_ignores_commands_suspends_the_mode() -> None:
     rig.now += 61.0
     rig.see(4300.0, 2000.0, age=122.0)
     assert rig.limiter.fallback is True
-    assert rig.limiter.decide("hold") is None
+    assert rig.limiter.decide("charge") == LimitDecision("keep")
     # A new reading brings the mode back.
     rig.see(4300.0, 0.0)
     assert rig.limiter.fallback is False
 
 
-def test_the_cap_rises_at_once_and_falls_after_ten_minutes() -> None:
-    """The register wears: an easing load must not rewrite it each time."""
+def test_the_cap_rises_at_once_and_falls_after_two_minutes() -> None:
+    """
+    An easing load must not rewrite the register each time.
+
+    Nor may it wait long: with ten minutes the owner's battery gave
+    2670 W for an excess of 1100 W (2026-12-25).
+    """
     rig = _Rig()
     rig.see(5000.0)
     assert rig.limiter.decide("hold") == LimitDecision("discharge", 2000.0)
-    for _ in range(10):  # 590 s at the lower load
+    for _ in range(2):  # 118 s at the lower load
         rig.now += 59.0
         rig.see(3900.0)
         assert rig.limiter.decide("hold") == LimitDecision("discharge", 2000.0)
-    rig.now += 11.0
+    rig.now += 3.0
     rig.see(3900.0)
     assert rig.limiter.decide("hold") == LimitDecision("discharge", 1000.0)
     rig.now += 4.0
@@ -272,12 +318,13 @@ def test_a_held_cap_does_not_delay_charging() -> None:
 
 
 def test_a_cycling_load_reuses_the_same_cap() -> None:
-    """Support that comes back within ten minutes needs no new value."""
+    """Support that comes back within two minutes needs no new value."""
     rig = _Rig()
     rig.see(5000.0)
-    rig.now += 300.0
+    rig.now += 61.0
     rig.see(1000.0)
-    rig.now += 120.0
+    assert rig.limiter.decide("hold") == LimitDecision("hold")
+    rig.now += 50.0
     rig.see(4300.0)
     assert rig.limiter.decide("hold") == LimitDecision("discharge", 2000.0)
 
@@ -286,9 +333,9 @@ def test_a_sensor_loss_does_not_forget_the_cap() -> None:
     """A flapping sensor must not turn into register writes."""
     rig = _Rig()
     rig.see(5000.0)
-    rig.now += 60.0
+    rig.now += 50.0
     rig.see(None)
-    rig.now += 60.0
+    rig.now += 50.0
     rig.see(4300.0)
     assert rig.limiter.house_load_w == 4300.0
     assert rig.limiter.decide("hold") == LimitDecision("discharge", 2000.0)

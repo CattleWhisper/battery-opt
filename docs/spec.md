@@ -511,7 +511,7 @@ planned CHARGE and HOLD quarters:
 
 - house over the limit → anti-feed with `max_discharge_power` (44003)
   set to the excess, rounded up to 250 W. The cap is written first. It
-  rises at once and falls only to the highest need of the last 10
+  rises at once and falls only to the highest need of the last 2
   minutes, because the register may wear;
 - house under the limit, planned CHARGE → force-charge at
   `limit - house`, rounded down to 50 W, to the plan's own target; HOLD
@@ -520,8 +520,11 @@ planned CHARGE and HOLD quarters:
 
 Planned DISCHARGE quarters run uncapped. The house load is the highest
 of the last 60 s. A missing sensor, a meter silent for 120 s or a battery
-reading that contradicts its last command for 120 s suspends the mode,
-notify once and run the plan. The actuation override, plan validation
+reading that contradicts its last command for 120 s suspends the mode
+and notifies once. Until the readings return nothing charges: a running
+charge stops, anything else is left as it is for 120 s and then goes to
+HOLD; only a planned DISCHARGE runs. While Home Assistant is starting,
+missing sensors count as loading, not lost. The actuation override, plan validation
 and three-strike health policy all still apply.
 
 ### UPS mode (ADR-0011)

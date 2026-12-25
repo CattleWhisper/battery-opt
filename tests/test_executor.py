@@ -939,7 +939,7 @@ def test_charging_and_sensor_loss_leave_the_cap_alone() -> None:
     _see(limiter, clock, 1000.0)
     asyncio.run(executor.tick(HOLD_AT))
     limiter.observe(PowerSample(None, 0.0, clock[0], clock[0]))
-    assert limiter.decide("hold") is None
+    assert limiter.fallback is True
     asyncio.run(executor.tick(HOLD_AT))
     asyncio.run(executor.tick(CHARGE_AT))
     caps = [value for name, value in driver.calls if name == "set_discharge_limit"]
@@ -950,6 +950,104 @@ def test_charging_and_sensor_loss_leave_the_cap_alone() -> None:
         ("set_state", ("discharge", None, None)),
         ("set_discharge_limit", 2500.0),
     ]
+
+
+def _lose_the_meter(limiter: PowerLimiter, clock: list[float], after: float) -> None:
+    """Feed a reading without the meter, `after` seconds later."""
+    clock[0] += after
+    limiter.observe(PowerSample(None, 0.0, clock[0], clock[0]))
+
+
+def test_a_start_without_the_meter_leaves_the_battery_alone() -> None:
+    """A restart must not turn running support into a charge (2026-12-25)."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver)
+    asyncio.run(executor.tick(CHARGE_AT))  # before any reading at all
+    _lose_the_meter(limiter, clock, 10)
+    asyncio.run(executor.tick(CHARGE_AT))
+    _lose_the_meter(limiter, clock, 120)
+    asyncio.run(executor.tick(CHARGE_AT))
+    assert driver.calls == []
+    _lose_the_meter(limiter, clock, 1)
+    asyncio.run(executor.tick(CHARGE_AT))
+    assert driver.calls == [("set_state", ("hold", None, None))]
+
+
+def test_support_outlives_a_short_meter_loss() -> None:
+    """The house is still over the limit: a flap must not drop the help."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver)
+    _see(limiter, clock, 4300.0)
+    asyncio.run(executor.tick(CHARGE_AT))
+    written = list(driver.calls)
+    _lose_the_meter(limiter, clock, 4)
+    asyncio.run(executor.tick(CHARGE_AT))
+    assert driver.calls == written
+    assert executor.last_action == "discharge"
+    _lose_the_meter(limiter, clock, 121)
+    asyncio.run(executor.tick(CHARGE_AT))
+    assert driver.calls[len(written) :] == [("set_state", ("hold", None, None))]
+
+
+@pytest.mark.parametrize("limited", [False, True])
+def test_a_running_charge_stops_when_the_meter_is_lost(limited: bool) -> None:  # noqa: FBT001
+    """Nobody can match it to the house: the limiter's own or the loop's."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver)
+    limiter.enabled = limited
+    _see(limiter, clock, 1200.0)
+    asyncio.run(executor.tick(CHARGE_AT))
+    assert executor.last_action == "charge"
+    limiter.enabled = True
+    _lose_the_meter(limiter, clock, 4)
+    asyncio.run(executor.tick(CHARGE_AT))
+    assert driver.calls[-1] == ("set_state", ("hold", None, None))
+    assert executor.last_action == "hold"
+
+
+def test_a_failed_stop_is_tried_again_without_the_meter() -> None:
+    """After a failed write nothing is known, but the charge may still run."""
+
+    class StopFails(FakeDriver):
+        fail = False
+
+        async def set_state(self, state: str, **kwargs: float | None) -> None:
+            if self.fail:
+                self.fail = False
+                msg = "injected"
+                raise DriverError(msg)
+            await super().set_state(state, **kwargs)  # type: ignore[arg-type]
+
+    driver = StopFails()
+    executor, limiter, clock = _limited(driver)
+    _see(limiter, clock, 1200.0)
+    asyncio.run(executor.tick(CHARGE_AT))
+    driver.fail = True
+    _lose_the_meter(limiter, clock, 4)
+    asyncio.run(executor.tick(CHARGE_AT))
+    asyncio.run(executor.tick(CHARGE_AT))
+    assert driver.calls[-1] == ("set_state", ("hold", None, None))
+
+
+def test_leaving_the_battery_alone_does_not_report_health() -> None:
+    """Nothing was written, so a failing driver is still failing."""
+    executor, limiter, clock = _limited(FakeDriver())
+    executor.report_unavailable(DriverUnavailableError("injected"))
+    _lose_the_meter(limiter, clock, 4)
+    asyncio.run(executor.tick(CHARGE_AT))
+    assert executor.healthy is False
+
+
+def test_the_override_reports_no_action_it_does_not_know() -> None:
+    """Off and without the meter: nothing written, nothing made up."""
+    driver = FakeDriver()
+    executor, limiter, clock = _limited(driver)
+    executor.actuation_enabled = False
+    _lose_the_meter(limiter, clock, 4)
+    asyncio.run(executor.tick(CHARGE_AT))
+    assert driver.calls == []
+    assert executor.last_action == "unknown"
+    assert executor.status == "ok (actuation disabled)"
 
 
 def test_planned_discharge_is_uncapped() -> None:

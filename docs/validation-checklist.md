@@ -128,9 +128,15 @@ Supervised, battery between 40% and 80%, watching the meter.
       note `sensor.battery_opt_discharge_cap_writes_today` for a week
 - [ ] Mode on, limit about 500 W above the idle load: switch on a 2 kW
       appliance. Import returns to the limit; note the seconds
+- [ ] Two appliances over the limit, switch one off: within about two
+      minutes the battery's output falls to the remaining excess (up to
+      250 W more)
 - [ ] Switch the appliance off: support ends after about a minute. In a
       planned charge quarter charging starts without passing the limit;
       in a planned hold quarter the battery rests (ADR-0014)
+- [ ] Restart Home Assistant while the battery supports a peak: it
+      never charges while the meter is unavailable, and support goes on
+      once the meter is back
 - [ ] Mode off: battery follows the plan, `max_discharge_power` reads
       2500 W
 

@@ -40,12 +40,29 @@ W, default 4400) layer on top of whatever plan is active:
   falls at once and rises slowly.
 - **Few writes to 44003** (amended 2026-12-24, owner's concern about
   flash wear). The cap moves in 250 W steps, rises at once and falls
-  only to the highest need of the last 10 minutes. While the mode is on
+  only to the highest need of the last 2 minutes (10 at first, see
+  below). While the mode is on
   it is lifted to 2500 W only for a planned discharge, not for a charge,
   a hold, a sensor loss or a restart. In a 6 h simulation (car, hob,
   noise) writes fell from 158-188 to 9-14. The cost is battery energy:
-  0.2-1.0 kWh more discharged in those runs.
+  0.2-1.0 kWh more discharged in those runs (both with 10 minutes).
   `sensor.battery_opt_discharge_cap_writes_today` counts them.
+- **The cap falls after 2 minutes, not 10** (amended 2026-12-25, owner:
+  the battery must supply only the excess). Anti-feed gives all the cap
+  allows, so a held cap is energy spent below the limit. After a
+  7.1 kW peak the battery gave 2670 W for eight minutes while the excess
+  was 1100 W, and close peaks kept restarting the wait. Replaying 3.5 h
+  of that day (2.5 kWh of real excess):
+
+  | Release | Discharged beyond the excess | Writes per hour |
+  |---|---|---|
+  | 10 min | 1.75 kWh | 5 |
+  | 2 min | 1.04 kWh | 11 |
+  | 1 min | 0.85 kWh | 17 |
+
+  One minute saves little more for half as many writes again. Falling
+  early only when the cap is far above the need did no better. The
+  rest comes from the 60 s peak and the 250 W step.
 - **House load = grid import - battery charge.** The battery sensor
   polls slower than the meter. Until it reports after a command (plus
   a 5 s ramp), the load is taken at its lower bound, so the battery's
@@ -61,10 +78,18 @@ W, default 4400) layer on top of whatever plan is active:
 - **It wins over UPS mode** (owner's choice): peaks may spend the
   outage reserve, and below the 27% floor, because run-time floor
   enforcement is the battery's (ADR-0008).
-- **Sensor loss**: notify once and return to the normal plan until the
-  readings come back. Lost means a sensor is missing, the meter is
-  silent for 120 s, or the battery reading is silent for 120 s after a
-  command it contradicts.
+- **Sensor loss**: notify once. Lost means a sensor is missing, the
+  meter is silent for 120 s, or the battery reading is silent for 120 s
+  after a command it contradicts.
+- **Without readings nothing charges** (amended 2026-12-25). At first a
+  loss returned to the normal plan. After a restart the battery loaded
+  25 s before the meter, the plan was CHARGE (all day on a flat tariff,
+  ADR-0014), and 2 kW of support became a blind charge: import read
+  7950 W with a 4400 W limit. Now a running charge stops at once and
+  anything else is left as it is for 120 s, then the battery rests. The
+  120 s count from the loss, or from the end of Home Assistant's start.
+  A planned discharge still runs: it can only lower the import. The
+  ADR-0007 loop, with its blind 2000 W, stays out while the mode is on.
 - **A silent battery sensor is not a fault by itself** (amended
   2026-12-24). Template sensors report only when the value changes: a
   full battery stays at 0 W in silence, and steady charging stayed at

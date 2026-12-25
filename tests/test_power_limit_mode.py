@@ -8,12 +8,14 @@ its sensors and the anti-feed cap are configured.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import TYPE_CHECKING
 
 import pytest
 from homeassistant.config_entries import ConfigSubentryData
-from homeassistant.core import State
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.core import CoreState, State
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_component import async_update_entity
 from homeassistant.util import dt as dt_util
@@ -65,10 +67,12 @@ BATTERY = {
 }
 
 
-async def _setup(hass: HomeAssistant, missing: str | None = None) -> MockConfigEntry:
+async def _setup(
+    hass: HomeAssistant, missing: str | None = None, *, meter: str = "500"
+) -> MockConfigEntry:
     """Load a current-schema entry with one battery subentry."""
     await hass.config.async_set_time_zone("Europe/Lisbon")
-    hass.states.async_set("sensor.grid_power", "500")
+    hass.states.async_set("sensor.grid_power", meter)
     hass.states.async_set("sensor.marstek_power", "0")
     hass.states.async_set(CAP, "2500")
     for key in (
@@ -256,6 +260,125 @@ async def test_a_restart_with_the_mode_on_does_not_touch_the_cap(
     async_mock_service(hass, "switch", "turn_on")
     await entry.runtime_data.executor.tick(datetime(2026, 1, 15, 8, 0))
     assert _values(numbers, CAP) == []
+
+
+async def _seconds_pass(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, seconds: int
+) -> None:
+    for _ in range(seconds // 10):
+        freezer.tick(10)
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+
+@pytest.mark.parametrize("late", ["sensor.grid_power", "sensor.marstek_power"])
+async def test_a_restart_during_a_peak_never_charges(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, late: str
+) -> None:
+    """
+    The owner's restart, 2026-12-25: one sensor loads after the other.
+
+    The plan charges all day here. Loading may take minutes, and only
+    the time after HA has started counts towards the two minutes.
+    """
+    freezer.move_to(WINTER_THURSDAY)
+    hass.set_state(CoreState.starting)
+    mock_restore_cache(hass, [State(SWITCH, "on")])
+    entry = await _setup(hass, meter="unavailable")
+    # The battery first: the meter's event must not find its old 0 W.
+    readings = {"sensor.marstek_power": "2000", "sensor.grid_power": "4700"}
+    for entity_id, watts in readings.items():
+        hass.states.async_set(entity_id, "unavailable" if entity_id == late else watts)
+    async_mock_service(hass, "number", "set_value")
+    selects = async_mock_service(hass, "select", "select_option")
+    controls = async_mock_service(hass, "switch", "turn_on")
+    async_mock_service(hass, "switch", "turn_off")
+    notes = async_mock_service(hass, "persistent_notification", "create")
+
+    # 20 minutes of loading, across a quarter-hour.
+    await _seconds_pass(hass, freezer, 1200)
+    assert notes == []
+    hass.set_state(CoreState.running)
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await _seconds_pass(hass, freezer, 60)
+    assert selects == []
+    assert controls == []
+
+    hass.states.async_set(late, readings[late])
+    hass.states.async_set("sensor.grid_power", "4710")
+    await hass.async_block_till_done()
+    assert [c.data["option"] for c in selects] == ["standby", "anti_feed"]
+    assert entry.runtime_data.executor.last_action == "discharge"
+
+
+async def test_support_does_not_wait_for_the_start_to_finish(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Another integration may load for minutes: with readings, act."""
+    freezer.move_to(WINTER_THURSDAY)
+    hass.set_state(CoreState.starting)
+    entry = await _setup(hass)
+    _enabled_at_3_kw(entry)
+    numbers = async_mock_service(hass, "number", "set_value")
+    async_mock_service(hass, "select", "select_option")
+    async_mock_service(hass, "switch", "turn_off")
+    hass.states.async_set("sensor.grid_power", "4300")
+    await hass.async_block_till_done()
+    assert _values(numbers, CAP) == [1500.0]
+    assert entry.runtime_data.executor.last_action == "discharge"
+
+
+async def test_a_meter_that_stays_away_ends_in_standby(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Two minutes after the start the battery rests, and is told once."""
+    freezer.move_to(WINTER_THURSDAY)
+    mock_restore_cache(hass, [State(SWITCH, "on")])
+    async_mock_service(hass, "number", "set_value")
+    selects = async_mock_service(hass, "select", "select_option")
+    async_mock_service(hass, "switch", "turn_on")
+    notes = async_mock_service(hass, "persistent_notification", "create")
+    await _setup(hass, meter="unavailable")
+    await _seconds_pass(hass, freezer, 120)
+    assert selects == []
+    await _seconds_pass(hass, freezer, 1200)
+    assert [c.data["option"] for c in selects] == ["standby"]
+    assert len(notes) == 1
+    assert "will not charge" in notes[0].data["message"]
+
+
+async def test_the_charge_loop_stays_out_while_a_blind_charge_stops(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Its 2000 W fallback must not land while the stop is on the wire."""
+    freezer.move_to(WINTER_THURSDAY)
+    entry = await _setup(hass)
+    _enabled_at_3_kw(entry)
+    numbers = async_mock_service(hass, "number", "set_value")
+    async_mock_service(hass, "switch", "turn_on")
+    async_mock_service(hass, "persistent_notification", "create")
+    options: list[str] = []
+
+    async def select(call: ServiceCall) -> None:
+        options.append(call.data["option"])
+        if len(options) < 3:  # the stop is the third order
+            return
+        # Another report from the lost meter while the write runs.
+        hass.states.async_set("sensor.grid_power", "unknown")
+        for _ in range(20):
+            await asyncio.sleep(0)
+
+    hass.services.async_register("select", "select_option", select)
+    hass.states.async_set("sensor.grid_power", "1500")
+    await hass.async_block_till_done()
+    assert options == ["standby", "charge"]
+    written = _values(numbers, "number.marstek_set_charge_power")
+    assert written == [1500.0]
+    hass.states.async_set("sensor.grid_power", "unavailable")
+    await hass.async_block_till_done()
+    assert options == ["standby", "charge", "standby"]
+    assert _values(numbers, "number.marstek_set_charge_power") == written
 
 
 async def test_the_mode_survives_a_restart(

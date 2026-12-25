@@ -53,7 +53,9 @@ schedule, which discharges.
 
 Power limit (ADR-0013): when the limiter has a decision it replaces the
 planned state for that tick, UPS mode included. The plan itself is
-untouched and resumes as soon as the limiter steps aside.
+untouched and resumes as soon as the limiter steps aside. Without
+sensor readings the limiter says "keep": the battery is left as it is,
+except that a running charge stops.
 
 This module is HA-free like the driver: the quarter-hour timer and
 the notification service live in the integration __init__; tests
@@ -81,6 +83,7 @@ from .core.static_schedule import chained_start_soc, static_plan
 from .core.tariff import DEFAULT_TARIFF
 from .core.ups import ups_plan, ups_start_soc_kwh
 from .driver import DriverError, DriverUnavailableError
+from .power_limit import LimitDecision
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -88,7 +91,7 @@ if TYPE_CHECKING:
 
     from .core.tariff import Tariff
     from .driver import BatteryDriver, BatteryState
-    from .power_limit import LimitDecision, PowerLimiter
+    from .power_limit import PowerLimiter
 
     PlanFactory = Callable[
         [date, Sequence[float], Sequence[float], BatteryParams], Plan
@@ -645,6 +648,10 @@ class BatteryOptExecutor:
         )
         limiter = self.power_limiter
         decision = None if limiter is None else limiter.decide(desired)
+        keep = decision is not None and decision.state == "keep"
+        # Not `_commanded_state`: a failed stop forgets that one.
+        if keep and self.last_action == "charge":
+            keep, decision = False, LimitDecision("hold")
         if not self.actuation_enabled:
             # Manual override: everything above still ran (plan and
             # validation) — only the driver write is skipped. A tick
@@ -653,8 +660,11 @@ class BatteryOptExecutor:
             self._commanded_state = None
             self._limit_command_w = None
             self._driver.invalidate()
-            self.last_action = desired if decision is None else decision.state
+            if not keep:
+                self.last_action = desired if decision is None else decision.state
             self._set_health(healthy=True, status="ok (actuation disabled)")
+            return
+        if keep:
             return
         try:
             if decision is not None:
