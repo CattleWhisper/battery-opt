@@ -838,7 +838,9 @@ async def test_all_entities_group_under_one_service_device(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, entry.entry_id)})
+    device = dr.async_get(hass).async_get_device_by_identifier(
+        (DOMAIN, entry.entry_id), entry.entry_id
+    )
     assert device is not None
     assert device.entry_type is DeviceEntryType.SERVICE
     assert device.name == "Battery Opt"

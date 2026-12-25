@@ -1,8 +1,8 @@
 -r requirements_lint.txt
 colorlog==6.10.1
-homeassistant==2026.6.4
-pytest-homeassistant-custom-component==0.13.340
+homeassistant==2026.10.4
+pytest-homeassistant-custom-component==0.13.375
 # usb/bluetooth (default_config) fail to import without this on a fresh venv
-aioesphomeapi==45.3.1
+aioesphomeapi==46.6.0
 # HA pins this only in its bluetooth manifest; newer majors break the test plugin
-habluetooth==6.8.1
+habluetooth==7.1.2

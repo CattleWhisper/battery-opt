@@ -438,6 +438,9 @@ async def test_a_restart_takes_the_charge_back_at_once(
     hass.set_state(CoreState.starting)
     _entry, services = await _setup(hass, freezer, "00:05")
     assert services.calls == []  # the battery's entities may still be loading
+    # The meter loads first. A battery reading of 0 here would look like a
+    # 4.6 kW house, and the loop would hold the charge back for a minute.
+    hass.states.async_set("sensor.m1_power", "unavailable")
     hass.states.async_set("sensor.grid_power", "4600")  # 2 kW house + 2.6 kW
     hass.states.async_set("sensor.m1_power", "-2500")
     hass.set_state(CoreState.running)

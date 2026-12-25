@@ -19,7 +19,7 @@ pytest             # run tests; single file: pytest tests/test_calendar.py
 
 - Ruff targets Python 3.14 with `select = ["ALL"]` (`.ruff.toml`) — expect strict linting, including full docstring and annotation rules.
 - `scripts/develop` exports `PYTHONPATH=custom_components` and starts `hass --config ./config --debug`; HA config lives in `config/configuration.yaml`.
-- Home Assistant version is pinned in `requirements_dev.txt` and `hacs.json` (currently 2026.6.4).
+- Home Assistant version is pinned in `requirements_dev.txt` and `hacs.json` (currently 2026.10.4).
 
 ## Architecture
 
