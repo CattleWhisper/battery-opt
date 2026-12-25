@@ -292,3 +292,79 @@ def test_a_sensor_loss_does_not_forget_the_cap() -> None:
     rig.see(4300.0)
     assert rig.limiter.house_load_w == 4300.0
     assert rig.limiter.decide("hold") == LimitDecision("discharge", 2000.0)
+
+
+def _full_battery_rig() -> _Rig:
+    """
+    Return a full battery refusing 850 W, just adjusted to 800 W.
+
+    The owner's install, 2026-12-25 10:36: 4400 W limit, 3.5 kW house.
+    """
+    rig = _Rig(limit_w=4400.0)
+    rig.limiter.mark_command(850.0)
+    rig.now += 60.0
+    rig.see(3530.0, -20.0)  # its own electronics
+    rig.limiter.mark_command(800.0)
+    return rig
+
+
+def test_a_peak_right_after_adjusting_a_full_battery_gets_support() -> None:
+    """The refused 800 W must not be taken off the house load."""
+    rig = _full_battery_rig()
+    rig.now += 8.0
+    rig.see(4517.0, 0.0, age=10.0)
+    assert rig.limiter.decide("charge") == LimitDecision("discharge", 250.0)
+
+
+def test_a_growing_peak_on_a_full_battery_raises_the_support() -> None:
+    """The refused order stays out of the sum once support is ordered."""
+    rig = _full_battery_rig()
+    rig.now += 8.0
+    rig.see(4517.0, 0.0, age=10.0)
+    rig.limiter.mark_command(-250.0)
+    rig.now += 4.0
+    rig.see(5500.0, 0.0, age=14.0)
+    assert rig.limiter.decide("charge") == LimitDecision("discharge", 1250.0)
+
+
+def test_a_full_battery_topping_itself_up_is_not_house_load() -> None:
+    """Its own charge fits under the limit: keep charging."""
+    rig = _full_battery_rig()
+    rig.now += 8.0
+    rig.see(4330.0, 0.0, age=10.0)
+    assert rig.limiter.decide("charge") == LimitDecision("charge", 850.0)
+
+
+def test_an_adjusted_charge_that_runs_is_still_taken_off() -> None:
+    """A battery that follows its orders is only turned down."""
+    rig = _Rig(limit_w=4400.0)
+    rig.limiter.mark_command(500.0)
+    rig.now += 60.0
+    rig.see(4000.0, 500.0)
+    rig.limiter.mark_command(850.0)
+    rig.now += 8.0
+    rig.see(4430.0, 500.0, age=10.0)
+    assert rig.limiter.decide("charge") == LimitDecision("charge", 800.0)
+
+
+def test_a_battery_that_starts_charging_is_no_longer_refusing() -> None:
+    """Refusal ends with the first reading that shows a charge."""
+    rig = _full_battery_rig()
+    rig.now += 8.0
+    rig.see(4330.0, 790.0)
+    rig.limiter.mark_command(850.0)
+    rig.now += 4.0
+    rig.see(4430.0, 790.0, age=4.0)
+    assert rig.limiter.decide("charge") == LimitDecision("charge", 800.0)
+
+
+def test_a_charge_after_support_is_expected_to_run() -> None:
+    """Support emptied the battery a little: the old refusal is over."""
+    rig = _full_battery_rig()
+    rig.limiter.mark_command(-250.0)
+    rig.now += 61.0
+    rig.see(3530.0)
+    rig.limiter.mark_command(850.0)
+    rig.now += 8.0
+    rig.see(4430.0, 0.0, age=10.0)
+    assert rig.limiter.decide("charge") == LimitDecision("charge", 800.0)

@@ -50,6 +50,14 @@ W, default 4400) layer on top of whatever plan is active:
   polls slower than the meter. Until it reports after a command (plus
   a 5 s ramp), the load is taken at its lower bound, so the battery's
   own charging is never mistaken for house load.
+- **A refused charge hides no load** (amended 2026-12-25). A full
+  battery refuses its charge order, but the order is still adjusted to
+  the house. After each adjustment the lower bound took the refused
+  power off the load for up to 35 s, and an 8 s peak of 4517 W over a
+  4400 W limit got no support. The mode keeps its own charge under the
+  limit, so while the battery refuses, a meter above the limit is house
+  load and gets support at once. Right after an adjustment, a meter
+  under the limit is still read as the battery topping itself up.
 - **It wins over UPS mode** (owner's choice): peaks may spend the
   outage reserve, and below the 27% floor, because run-time floor
   enforcement is the battery's (ADR-0008).

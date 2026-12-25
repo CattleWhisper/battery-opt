@@ -122,6 +122,7 @@ class PowerLimiter:
             sample.grid_import_w,
             sample.battery_charge_w,
             sample.battery_read_at,
+            limit_w=self.limit_w,
         )
         while self._cap_peaks and self._cap_peaks[-1][1] <= load_w:
             self._cap_peaks.pop()
